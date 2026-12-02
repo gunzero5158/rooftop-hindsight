@@ -1,12 +1,12 @@
 import { Candle, HindsightKeyLevel, HindsightSummaryPayload, MarketCode, TimeframeCode, exportKeyLevel } from "../shared-types/interop";
-import { AtomPreScanResult, checkAtomCondition, preScanAllAtoms } from "./univariatePreScan";
-import { buildMagnitudeProfile, enrichSwingsWithFeatures } from "./magnitudeProfile";
+import { AtomPreScanResult, checkAtomCondition, preScanBearishAtoms, preScanCandidateAtoms } from "./univariatePreScan";
+import { buildMagnitudeProfile, buildPeakSummary, enrichSwingsWithFeatures } from "./magnitudeProfile";
 import { buildNearTriggers } from "./nearTrigger";
-import { KeyLevelTouchStat, scanAllKeyLevels } from "./keyLevelStats";
-import { ConditionAtom, EvaluationResult, HindsightHypothesis, MagnitudeProfile, NearTriggerRule, SwingSegment } from "./types";
-import { generateLocalHypotheses } from "./gridSearchFallback";
-import { evaluateHypothesis } from "./hypothesisEvaluator";
-import { extractSwings } from "./swingExtractor";
+import { KeyLevelTouchStat, scanAllKeyLevels, scanAllResistanceLevels } from "./keyLevelStats";
+import { ConditionAtom, EvaluationResult, HindsightHypothesis, MagnitudeProfile, NearTriggerRule, PeakSummary, SwingSegment } from "./types";
+import { generateBearishHypotheses, generateLocalHypotheses } from "./gridSearchFallback";
+import { buildForwardWindowCache, evaluateHypothesis } from "./hypothesisEvaluator";
+import { extractSwingSegments } from "./swingExtractor";
 import { buildFeatureTimeline } from "./featureTimeline";
 
 export const ALLOWED_CATEGORIES = new Set([
@@ -130,6 +130,9 @@ export function sanitizeConditionAtom(raw: unknown): ConditionAtom | null {
       cleanParams.maKey = maKey;
       cleanParams.minPct = typeof params.minPct === "number" ? params.minPct : -2.5;
       cleanParams.maxPct = typeof params.maxPct === "number" ? params.maxPct : 2.5;
+      if (params.approachFrom === "above" || params.approachFrom === "below") {
+        cleanParams.approachFrom = params.approachFrom;
+      }
       break;
     }
     case "kdj_zone_or_cross": {
@@ -148,7 +151,7 @@ export function sanitizeConditionAtom(raw: unknown): ConditionAtom | null {
     }
     case "macd_state": {
       const mode = String(params.mode || "golden_cross");
-      if (!["golden_cross", "bottom_divergence", "top_divergence", "hist_positive"].includes(mode)) return null;
+      if (!["golden_cross", "death_cross", "bottom_divergence", "top_divergence", "hist_positive"].includes(mode)) return null;
       cleanParams.mode = mode;
       break;
     }
@@ -163,7 +166,8 @@ export function sanitizeConditionAtom(raw: unknown): ConditionAtom | null {
       break;
     }
     case "vpvr_zone_near": {
-      cleanParams.target = "poc";
+      const target = String(params.target || "poc");
+      cleanParams.target = ["poc", "vah", "val"].includes(target) ? target : "poc";
       cleanParams.tolerancePct = typeof params.tolerancePct === "number" ? params.tolerancePct : 2.0;
       break;
     }
@@ -277,7 +281,18 @@ export async function runHindsightPipeline(
     apiKey?: string;
     model?: string;
   }
-): Promise<HindsightSummaryPayload & { hypothesesResults: EvaluationResult[]; swings: SwingSegment[]; magnitudeProfile: MagnitudeProfile; nearTriggers: NearTriggerRule[]; analysisStartIndex: number }> {
+): Promise<
+  HindsightSummaryPayload & {
+    hypothesesResults: EvaluationResult[];
+    swings: SwingSegment[];
+    bearishPeaks: SwingSegment[];
+    magnitudeProfile: MagnitudeProfile;
+    peakSummary: PeakSummary;
+    nearTriggers: NearTriggerRule[];
+    peakNearTriggers: NearTriggerRule[];
+    analysisStartIndex: number;
+  }
+> {
   const minSwingPct = options.minSwingPct ?? 0.10;
   const horizonBars = options.horizonBars ?? 40;
   const timeframe = options.timeframe ?? "daily";
@@ -286,18 +301,41 @@ export async function runHindsightPipeline(
   // Keep at least half of the series for analysis when history is short
   const startIndex = Math.min(options.warmupBars ?? 0, Math.floor(candles.length / 2));
 
-  // 1. Swings & Timeline (timeline uses full series so warmup stabilizes indicators)
-  const timeline = buildFeatureTimeline(candles);
-  const rawSwings = extractSwings(candles, { minSwingPct, horizonBars }).filter(s => s.startIndex >= startIndex);
-  const swings = enrichSwingsWithFeatures(rawSwings, timeline);
+  // 1. Swings, Bearish Peaks & Timeline (skip local window scans during early warmup bars)
+  const timeline = buildFeatureTimeline(candles, Math.max(0, startIndex - 2));
+  const extracted = extractSwingSegments(candles, minSwingPct, horizonBars);
+  const swings = enrichSwingsWithFeatures(
+    extracted.successfulSwings.filter(s => s.startIndex >= startIndex),
+    timeline,
+    "bullish"
+  );
+  const failedRebounds = extracted.failedRebounds.filter(f => f.startIndex >= startIndex);
+  const bearishPeaks = enrichSwingsWithFeatures(
+    extracted.bearishPeaks.filter(p => p.startIndex >= startIndex),
+    timeline,
+    "bearish"
+  );
 
-  // 2. Statistics & Magnitude / Multiplier Profile
+  // Precompute forward window maxHigh/minLow and baselines once for all ~60 rule evaluations
+  const forwardCache = buildForwardWindowCache(candles, minSwingPct, horizonBars, startIndex);
+
+  // 2. Statistics, Magnitude / Multiplier Profile & Overhead Resistance (Module C)
   const keyLevelStats = scanAllKeyLevels(candles, timeline, startIndex);
-  const preScanResults = preScanAllAtoms(candles, timeline, swings, minSwingPct, horizonBars, startIndex);
-  const magnitudeProfile = buildMagnitudeProfile(candles, swings, timeline, { minSwingPct, horizonBars, startIndex });
+  const resistanceStats = scanAllResistanceLevels(candles, timeline, startIndex);
+  const preScanResults = preScanCandidateAtoms(timeline, swings, failedRebounds);
+  const bearishPreScan = preScanBearishAtoms(timeline, bearishPeaks, startIndex);
+  const magnitudeProfile = buildMagnitudeProfile(candles, swings, timeline, {
+    minSwingPct,
+    horizonBars,
+    startIndex,
+    forwardCache,
+  });
+  const peakSummary = buildPeakSummary(bearishPeaks);
 
-  // 3. Generate Hypotheses: local fallback is always generated to ensure stability
-  const fallbackHypotheses = generateLocalHypotheses(preScanResults, keyLevelStats);
+  // 3. Generate Hypotheses: keep bullish and bearish local fallbacks separate so AI mode retains Module C
+  const bullishFallbacks = generateLocalHypotheses(preScanResults, keyLevelStats);
+  const bearishFallbacks = generateBearishHypotheses(bearishPreScan, resistanceStats);
+  const fallbackHypotheses = [...bullishFallbacks, ...bearishFallbacks];
   let hypothesesToEvaluate = fallbackHypotheses;
 
   // If AI key provided or available in env, try generating AI hypotheses
@@ -326,8 +364,8 @@ export async function runHindsightPipeline(
       if (aiResponse) {
         const validated = validateAndSanitizeHypotheses(extractHypothesisArray(JSON.parse(aiResponse)));
         if (validated.length > 0) {
-          // Merge validated AI hypotheses with top fallbacks
-          hypothesesToEvaluate = [...validated, ...fallbackHypotheses.slice(0, 3)];
+          // Merge validated AI hypotheses with top bullish fallbacks AND full bearish peak rules
+          hypothesesToEvaluate = [...validated, ...bullishFallbacks.slice(0, 3), ...bearishFallbacks];
         }
       }
     } catch {
@@ -336,10 +374,10 @@ export async function runHindsightPipeline(
     }
   }
 
-  // 4. Evaluate each hypothesis (drop rules that never fired)
+  // 4. Evaluate each hypothesis using shared forwardCache (drop rules that never fired)
   const results = rankResults(
     hypothesesToEvaluate
-      .map(h => evaluateHypothesis(candles, timeline, h, { minSwingPct, horizonBars, startIndex }))
+      .map(h => evaluateHypothesis(candles, timeline, h, { minSwingPct, horizonBars, startIndex, forwardCache }))
       .filter(r => r.triggerCount > 0)
   );
 
@@ -364,9 +402,10 @@ export async function runHindsightPipeline(
     }
   }
 
-  const nearTriggers = buildNearTriggers(results, latestFeature, 5);
+  const nearTriggers = buildNearTriggers(results, latestFeature, 5, "bullish");
+  const peakNearTriggers = buildNearTriggers(results, latestFeature, 3, "bearish");
 
-  // 6. Synthesize current key levels from strong keyLevelStats
+  // 6. Synthesize current key levels (support + resistance) from touch stats
   const keyLevels: HindsightKeyLevel[] = [];
   const strongLevels = keyLevelStats
     .filter(k => k.totalTouches >= 2 && k.holdRate >= 0.5)
@@ -397,6 +436,35 @@ export async function runHindsightPipeline(
     }
   }
 
+  const strongResistance = resistanceStats
+    .filter(k => k.totalTouches >= 2 && k.holdRate >= 0.5)
+    .sort((a, b) => b.holdRate - a.holdRate);
+
+  for (const lvl of strongResistance.slice(0, 4)) {
+    const maVal = latestFeature.mas[lvl.maKey];
+    if (maVal && Number.isFinite(maVal)) {
+      const p = lvl.maKey.replace(/^(EMA|MA)/, "");
+      const periodNum = parseInt(p, 10);
+      const isEma = lvl.maKey.startsWith("EMA");
+
+      keyLevels.push(
+        exportKeyLevel({
+          kind: "resistance",
+          price: Number(maVal.toFixed(2)),
+          currentPrice,
+          sourceRuleTitle: `${lvl.maKey} 均线压力 (${lvl.totalHolds}/${lvl.totalTouches} 次受阻回落)`,
+          pierce80Pct: lvl.maxPierceDepthPct80,
+          touches: lvl.totalTouches,
+          holdRate: lvl.holdRate,
+          falseBreakRate: lvl.falseBreakRate,
+          maType: isEma ? "EMA" : "MA",
+          maPeriod: periodNum,
+          confirmDays: lvl.recommendedConfirmDays,
+        })
+      );
+    }
+  }
+
   return {
     version: "hindsight-v1",
     symbol,
@@ -411,8 +479,11 @@ export async function runHindsightPipeline(
     keyLevels,
     hypothesesResults: results,
     swings,
+    bearishPeaks,
     magnitudeProfile,
+    peakSummary,
     nearTriggers,
+    peakNearTriggers,
     analysisStartIndex: startIndex,
   };
 }

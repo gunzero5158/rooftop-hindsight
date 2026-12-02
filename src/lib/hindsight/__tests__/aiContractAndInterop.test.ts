@@ -175,4 +175,46 @@ describe("aiContractAndInterop", () => {
     expect(url).toContain("confirm=1");
     expect(url).toContain("source=rooftop-hindsight");
   });
+
+  it("TC-IO-02: Resistance key level maps to refTarget instead of refSupport and pairs support stop", () => {
+    const resLevel = exportKeyLevel({
+      kind: "resistance",
+      price: 1650,
+      currentPrice: 1480,
+      sourceRuleTitle: "EMA60 均线压力",
+      pierce80Pct: 2.0,
+      touches: 6,
+      holdRate: 0.833,
+      maType: "EMA",
+      maPeriod: 60,
+    });
+    const supLevel = exportKeyLevel({
+      kind: "support",
+      price: 1400,
+      currentPrice: 1480,
+      sourceRuleTitle: "EMA20 均线支撑",
+      pierce80Pct: 1.5,
+      touches: 5,
+      holdRate: 0.8,
+      maType: "EMA",
+      maPeriod: 20,
+      confirmDays: 1,
+    });
+
+    // Resistance breakout confirmation sits above resistance price (1650 * 1.02 = 1683)
+    expect(resLevel.suggestedStop).toBe(1683);
+
+    // Without paired support: refTarget = 1650, refSupport/suggestedStop left undefined (not polluted with 1683)
+    const soloParams = keyLevelToCrossToolParams(resLevel, "600519.SS", 1480, 15);
+    expect(soloParams.refTarget).toBe(1650);
+    expect(soloParams.refSupport).toBeUndefined();
+    expect(soloParams.suggestedStop).toBeUndefined();
+
+    // With paired support: refTarget = 1650 AND stop-loss comes from support (1400 * 0.985 = 1379)
+    const pairedParams = keyLevelToCrossToolParams(resLevel, "600519.SS", 1480, 15, supLevel);
+    expect(pairedParams.refTarget).toBe(1650);
+    expect(pairedParams.refSupport).toBe(1400);
+    expect(pairedParams.suggestedStop).toBe(1379);
+    expect(pairedParams.maPeriod).toBe(20);
+  });
 });

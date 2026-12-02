@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { Candle } from "@/lib/shared-types/interop";
 import { buildFeatureTimeline } from "../featureTimeline";
-import { evaluateHypothesis, wilsonLowerBound, binomialUpperTail } from "../hypothesisEvaluator";
+import { buildForwardWindowCache, evaluateHypothesis, wilsonLowerBound, binomialUpperTail } from "../hypothesisEvaluator";
 import { buildNearTriggers } from "../nearTrigger";
 import { HindsightHypothesis } from "../types";
 
@@ -358,5 +358,60 @@ describe("hypothesisEvaluator", () => {
     expect(near.length).toBe(1);
     expect(near[0].conditions.length).toBe(2);
     expect(near[0].closeness).toBeGreaterThan(0.5);
+  });
+
+  it("TC-EV-07: ForwardWindowCache equivalence and approachFrom directional isolation", () => {
+    const candles = createCandles(240, 100);
+    // Uptrend bars 40..90 so price stays above EMA20, then pulls back into EMA20 at bar 91
+    for (let i = 40; i <= 90; i++) {
+      const p = 100 + (i - 40) * 0.4; // rises to 120
+      candles[i] = { ...candles[i], open: p, high: p + 0.5, low: p - 0.5, close: p };
+    }
+    const preTl = buildFeatureTimeline(candles);
+    const emaAt90 = preTl[90].mas["EMA20"];
+    // Bar 91 pulls back from above into EMA20 band, followed by rally to +15%
+    candles[91] = { ...candles[91], open: emaAt90 * 1.01, high: emaAt90 * 1.01, low: emaAt90 * 0.995, close: emaAt90 };
+    for (let j = 92; j <= 135; j++) {
+      const rally = emaAt90 * 1.16;
+      candles[j] = { ...candles[j], open: rally, high: rally + 0.5, low: rally - 0.5, close: rally };
+    }
+
+    const timeline = buildFeatureTimeline(candles, 18);
+    const cache = buildForwardWindowCache(candles, 0.10, 40, 20);
+
+    const pullbackHypo: HindsightHypothesis = {
+      id: "pullback_above",
+      category: "support_hold",
+      title: "回踩 EMA20",
+      conditions: [{ type: "price_near_ma", params: { maKey: "EMA20", minPct: -2.5, maxPct: 2.5, approachFrom: "above" } }],
+      aiRationale: "test",
+    };
+    const rejectHypo: HindsightHypothesis = {
+      id: "reject_below",
+      category: "bearish_peak",
+      title: "反抽 EMA20",
+      conditions: [{ type: "price_near_ma", params: { maKey: "EMA20", minPct: -2.5, maxPct: 2.5, approachFrom: "below" } }],
+      aiRationale: "test",
+    };
+
+    const uncached = evaluateHypothesis(candles, timeline, pullbackHypo, { minSwingPct: 0.10, horizonBars: 40, startIndex: 20 });
+    const cached = evaluateHypothesis(candles, timeline, pullbackHypo, {
+      minSwingPct: 0.10,
+      horizonBars: 40,
+      startIndex: 20,
+      forwardCache: cache,
+    });
+
+    // Cached evaluation must match uncached evaluation identically
+    expect(cached).toEqual(uncached);
+    // Bar 91 approached from above -> triggers pullback_above, NOT reject_below
+    expect(cached.triggeredIndices).toContain(91);
+    const rejectRes = evaluateHypothesis(candles, timeline, rejectHypo, {
+      minSwingPct: 0.10,
+      horizonBars: 40,
+      startIndex: 20,
+      forwardCache: cache,
+    });
+    expect(rejectRes.triggeredIndices).not.toContain(91);
   });
 });

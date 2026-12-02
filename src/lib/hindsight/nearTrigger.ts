@@ -26,6 +26,10 @@ export function computeConditionGap(feat: TimelineFeatures, atom: ConditionAtom)
       const current = `距 ${maKey} ${Number.isFinite(dist) && dist >= 0 ? "+" : ""}${fmt(dist)}%`;
       if (satisfied) return done(current);
       if (!Number.isFinite(dist)) return notYet(current, "均线数据不足", 0);
+      if (dist >= minPct && dist <= maxPct) {
+        const dirHint = p.approachFrom === "below" ? "非下方反抽结构" : "非上方回踩结构";
+        return notYet(current, `前置方向不符 (${dirHint})`, 0.25);
+      }
       return dist > maxPct
         ? notYet(current, `还需回落约 ${fmt(dist - maxPct)}% 进入均线带`, 1 - (dist - maxPct) / 10)
         : notYet(current, `还需反弹约 ${fmt(minPct - dist)}% 回到均线带`, 1 - (minPct - dist) / 10);
@@ -67,9 +71,22 @@ export function computeConditionGap(feat: TimelineFeatures, atom: ConditionAtom)
       return notYet(current, `还差 ${fmt(dist - tol)}%`, Number.isFinite(dist) ? 1 - (dist - tol) / 10 : 0);
     }
     case "vpvr_zone_near": {
+      const target = String(p.target || "poc");
       const tol = Number(p.tolerancePct ?? 2.0);
-      const dist = feat.vpvr ? Math.abs(feat.vpvr.distPocPct) : NaN;
-      const current = `距 POC ${fmt(dist)}%`;
+      let dist = NaN;
+      let targetLabel = "POC";
+      if (feat.vpvr) {
+        if (target === "vah" && feat.vpvr.vah > 0) {
+          dist = Math.abs(((feat.close - feat.vpvr.vah) / feat.vpvr.vah) * 100);
+          targetLabel = "VAH";
+        } else if (target === "val" && feat.vpvr.val > 0) {
+          dist = Math.abs(((feat.close - feat.vpvr.val) / feat.vpvr.val) * 100);
+          targetLabel = "VAL";
+        } else {
+          dist = Math.abs(feat.vpvr.distPocPct);
+        }
+      }
+      const current = `距 ${targetLabel} ${fmt(dist)}%`;
       if (satisfied) return done(current);
       return notYet(current, `还差 ${fmt(dist - tol)}%`, Number.isFinite(dist) ? 1 - (dist - tol) / 10 : 0);
     }
@@ -97,18 +114,21 @@ export function computeConditionGap(feat: TimelineFeatures, atom: ConditionAtom)
 }
 
 /**
- * Ranks reliable bullish rules by how close the latest bar is to triggering them.
+ * Ranks reliable rules by how close the latest bar is to triggering them.
  */
 export function buildNearTriggers(
   results: EvaluationResult[],
   latestFeature: TimelineFeatures,
-  limit: number = 5
+  limit: number = 5,
+  mode: "bullish" | "bearish" = "bullish"
 ): NearTriggerRule[] {
+  const allowedCategories =
+    mode === "bullish"
+      ? new Set<NearTriggerRule["category"]>(["bullish_entry", "support_hold"])
+      : new Set<NearTriggerRule["category"]>(["bearish_peak", "breakdown_risk"]);
+
   return results
-    .filter(r =>
-      (r.hypothesis.category === "bullish_entry" || r.hypothesis.category === "support_hold") &&
-      r.status !== "insufficient_sample"
-    )
+    .filter(r => allowedCategories.has(r.hypothesis.category) && r.status !== "insufficient_sample")
     .map(r => {
       const conditions = r.hypothesis.conditions.map(c => computeConditionGap(latestFeature, c));
       const closeness = conditions.reduce((a, c) => a + c.closeness, 0) / Math.max(1, conditions.length);

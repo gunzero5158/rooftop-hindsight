@@ -8,7 +8,7 @@ import {
   createSeriesMarkers,
   ColorType,
   IChartApi,
-  ISeriesApi,
+  ISeriesMarkersPluginApi,
   SeriesMarker,
   Time,
 } from "lightweight-charts";
@@ -19,24 +19,28 @@ import { calculateEMA } from "@/lib/indicators/indicators";
 interface ChartProps {
   candles: Candle[];
   swings?: SwingSegment[];
+  bearishPeaks?: SwingSegment[];
   selectedRuleResult?: EvaluationResult | null;
 }
 
 export default function HindsightChart({
   candles,
   swings = [],
+  bearishPeaks = [],
   selectedRuleResult,
 }: ChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartInstanceRef = useRef<IChartApi | null>(null);
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
 
+  // Effect 1: Create chart and set base series / EMAs ONLY when `candles` changes
   useEffect(() => {
     if (!containerRef.current || candles.length === 0) return;
 
-    // Clean up previous instance
     if (chartInstanceRef.current) {
       chartInstanceRef.current.remove();
       chartInstanceRef.current = null;
+      markersPluginRef.current = null;
     }
 
     const container = containerRef.current;
@@ -87,7 +91,7 @@ export default function HindsightChart({
     // 2. EMA20 Line
     const ema20Values = calculateEMA(candles, 20);
     const ema20Series = chart.addSeries(LineSeries, {
-      color: "#eab308", // Yellow
+      color: "#eab308",
       lineWidth: 1,
       title: "EMA20",
     });
@@ -99,7 +103,7 @@ export default function HindsightChart({
     // 3. EMA60 Line
     const ema60Values = calculateEMA(candles, 60);
     const ema60Series = chart.addSeries(LineSeries, {
-      color: "#38bdf8", // Sky blue
+      color: "#38bdf8",
       lineWidth: 2,
       title: "EMA60",
     });
@@ -108,49 +112,10 @@ export default function HindsightChart({
       .filter(d => Number.isFinite(d.value));
     ema60Series.setData(ema60Data);
 
-    // 4. Markers
-    const markers: SeriesMarker<Time>[] = [];
-
-    // Historical swings: mark trough start points
-    for (const s of swings) {
-      if (s.startDate) {
-        markers.push({
-          time: s.startDate as Time,
-          position: "belowBar",
-          color: "#10b981",
-          shape: "arrowUp",
-          text: `+${s.gainPct.toFixed(0)}%`,
-        });
-      }
-    }
-
-    // Selected rule historical trigger points
-    if (selectedRuleResult) {
-      const winningSet = new Set(selectedRuleResult.winningIndices);
-      for (const idx of selectedRuleResult.triggeredIndices) {
-        const c = candles[idx];
-        if (c) {
-          const isWin = winningSet.has(idx);
-          markers.push({
-            time: c.date as Time,
-            position: "aboveBar",
-            color: isWin ? "#f59e0b" : "#64748b",
-            shape: "circle",
-            text: isWin ? "触发-达标" : "触发-未达标",
-          });
-        }
-      }
-    }
-
-    if (markers.length > 0) {
-      // Sort markers by time ascending as required by lightweight-charts
-      markers.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
-      createSeriesMarkers(candleSeries, markers);
-    }
-
+    // Initialize empty markers plugin once per candle series
+    markersPluginRef.current = createSeriesMarkers(candleSeries, []);
     chart.timeScale().fitContent();
 
-    // Resize observer
     const handleResize = () => {
       if (containerRef.current && chartInstanceRef.current) {
         chartInstanceRef.current.applyOptions({
@@ -162,12 +127,73 @@ export default function HindsightChart({
 
     return () => {
       window.removeEventListener("resize", handleResize);
+      markersPluginRef.current = null;
       if (chartInstanceRef.current) {
         chartInstanceRef.current.remove();
         chartInstanceRef.current = null;
       }
     };
-  }, [candles, swings, selectedRuleResult]);
+  }, [candles]);
+
+  // Effect 2: Update markers incrementally without destroying the chart or resetting user zoom
+  useEffect(() => {
+    if (!markersPluginRef.current || candles.length === 0) return;
+
+    const markers: SeriesMarker<Time>[] = [];
+    // Omit swing gain labels when a rule is selected or on dense long-history charts (>30 pivots)
+    const showPivotText = !selectedRuleResult && swings.length + bearishPeaks.length <= 30;
+
+    for (const s of swings) {
+      if (s.startDate) {
+        markers.push({
+          time: s.startDate as Time,
+          position: "belowBar",
+          color: "#10b981",
+          shape: "arrowUp",
+          text: showPivotText ? `+${s.gainPct.toFixed(0)}%` : "",
+        });
+      }
+    }
+
+    for (const p of bearishPeaks) {
+      if (p.startDate) {
+        markers.push({
+          time: p.startDate as Time,
+          position: "aboveBar",
+          color: "#f43f5e",
+          shape: "arrowDown",
+          text: showPivotText ? `-${Math.abs(p.gainPct).toFixed(0)}%` : "",
+        });
+      }
+    }
+
+    if (selectedRuleResult) {
+      const winningSet = new Set(selectedRuleResult.winningIndices);
+      const isBearishRule =
+        selectedRuleResult.hypothesis.category === "bearish_peak" ||
+        selectedRuleResult.hypothesis.category === "breakdown_risk";
+      for (const idx of selectedRuleResult.triggeredIndices) {
+        const c = candles[idx];
+        if (c) {
+          const isWin = winningSet.has(idx);
+          markers.push({
+            time: c.date as Time,
+            position: isBearishRule ? "aboveBar" : "belowBar",
+            color: isBearishRule
+              ? isWin ? "#fb7185" : "#64748b"
+              : isWin ? "#f59e0b" : "#64748b",
+            shape: "circle",
+            text: isBearishRule
+              ? isWin ? "风险-应验" : "风险-未跌"
+              : isWin ? "触发-达标" : "触发-未达标",
+          });
+        }
+      }
+    }
+
+    markers.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
+    markersPluginRef.current.setMarkers(markers);
+  }, [candles, swings, bearishPeaks, selectedRuleResult]);
 
   return (
     <div className="relative w-full rounded-xl border border-slate-800 bg-slate-950 p-4 shadow-xl">
@@ -185,7 +211,11 @@ export default function HindsightChart({
             </span>
             <span className="flex items-center gap-1.5">
               <span className="text-emerald-400 font-bold">↑</span>
-              <span className="text-slate-400">历史波段启动点 (&ge;10%)</span>
+              <span className="text-slate-400">波段启动底</span>
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="text-rose-400 font-bold">↓</span>
+              <span className="text-slate-400">阶段见顶峰</span>
             </span>
           </div>
         </div>

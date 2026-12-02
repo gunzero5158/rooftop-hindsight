@@ -26,8 +26,22 @@ import {
   buildTradeDisciplineUrl,
   keyLevelToCrossToolParams,
 } from "@/lib/shared-types/interop";
-import { SwingSegment, EvaluationResult, MagnitudeProfile, NearTriggerRule } from "@/lib/hindsight/types";
+import {
+  SwingSegment,
+  EvaluationResult,
+  MagnitudeProfile,
+  NearTriggerRule,
+  PeakSummary,
+} from "@/lib/hindsight/types";
 import { conditionLabel } from "@/lib/hindsight/conditionLabel";
+import {
+  ValidationRecord,
+  loadValidationLedger,
+  saveValidationLedger,
+  upsertValidationRecord,
+  deleteValidationRecord,
+} from "@/lib/hindsight/validationLedger";
+import ValidationLedgerPanel from "@/components/ValidationLedgerPanel";
 
 // Dynamic import for Lightweight Charts (no SSR)
 const HindsightChart = dynamic(() => import("@/components/HindsightChart"), {
@@ -64,13 +78,21 @@ export default function HindsightDashboard() {
   // Analysis result states
   const [payload, setPayload] = useState<HindsightSummaryPayload | null>(null);
   const [swings, setSwings] = useState<SwingSegment[]>([]);
+  const [bearishPeaks, setBearishPeaks] = useState<SwingSegment[]>([]);
   const [magnitudeProfile, setMagnitudeProfile] = useState<MagnitudeProfile | null>(null);
+  const [peakSummary, setPeakSummary] = useState<PeakSummary | null>(null);
   const [nearTriggers, setNearTriggers] = useState<NearTriggerRule[]>([]);
+  const [peakNearTriggers, setPeakNearTriggers] = useState<NearTriggerRule[]>([]);
   const [candles, setCandles] = useState<Candle[]>([]);
   const [hypothesesResults, setHypothesesResults] = useState<EvaluationResult[]>([]);
   const [selectedRule, setSelectedRule] = useState<EvaluationResult | null>(null);
-  const [activeTab, setActiveTab] = useState<"rules" | "swings">("rules");
+  const [activeTab, setActiveTab] = useState<"rules" | "swings" | "ledger">("rules");
+  const [ruleFilter, setRuleFilter] = useState<"all" | "bullish" | "bearish">("all");
+  const [swingDrawerMode, setSwingDrawerMode] = useState<"bullish" | "bearish">("bullish");
+  const [levelTab, setLevelTab] = useState<"support" | "resistance">("support");
   const [swingSort, setSwingSort] = useState<"date" | "gain">("gain");
+  const [validationRecords, setValidationRecords] = useState<ValidationRecord[]>([]);
+  const [ledgerNotice, setLedgerNotice] = useState<string | null>(null);
   const [disciplineUrlModal, setDisciplineUrlModal] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isMock, setIsMock] = useState(false);
@@ -89,8 +111,11 @@ export default function HindsightDashboard() {
       if (data.success) {
         setPayload(data);
         setSwings(data.swings || []);
+        setBearishPeaks(data.bearishPeaks || []);
         setMagnitudeProfile(data.magnitudeProfile || null);
+        setPeakSummary(data.peakSummary || null);
         setNearTriggers(data.nearTriggers || []);
+        setPeakNearTriggers(data.peakNearTriggers || []);
         setCandles(data.candles || []);
         setIsMock(Boolean(data.isMock));
         // Server already ranks by sample reliability, significance, and Wilson lower bound
@@ -108,11 +133,47 @@ export default function HindsightDashboard() {
     }
   };
 
-  // Initial fetch on mount only
+  // Load persisted forward validation ledger and run initial analysis on mount
   useEffect(() => {
+    setValidationRecords(loadValidationLedger());
     fetchAnalysis();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const handleRecordValidation = (params: {
+    ruleId: string;
+    ruleTitle: string;
+    category: EvaluationResult["hypothesis"]["category"];
+    winRate: number;
+  }) => {
+    if (!payload || candles.length === 0) return;
+    const latestCandle = candles[candles.length - 1];
+    const rec: ValidationRecord = {
+      id: `${payload.symbol}_${latestCandle.date}_${params.ruleId}_${Date.now()}`,
+      symbol: payload.symbol,
+      market: payload.market,
+      timeframe: payload.timeframe,
+      ruleId: params.ruleId,
+      ruleTitle: params.ruleTitle,
+      category: params.category,
+      signalDate: latestCandle.date,
+      entryPrice: latestCandle.close,
+      minSwingPct: payload.minSwingPct,
+      horizonBars: payload.timeframe === "weekly" ? 15 : 40,
+      expectedWinRate: params.winRate,
+      createdAt: new Date().toISOString(),
+      status: "pending",
+      barsElapsed: 0,
+      maxFavorablePct: 0,
+      maxAdversePct: 0,
+      latestPrice: latestCandle.close,
+      latestDate: latestCandle.date,
+    };
+    const next = upsertValidationRecord(rec);
+    setValidationRecords(next);
+    setLedgerNotice(`已将「${params.ruleTitle}」(${latestCandle.date}) 记入前向验证账本`);
+    setTimeout(() => setLedgerNotice(null), 3500);
+  };
 
   const handleSelectPreset = (item: (typeof PRESET_SYMBOLS)[0]) => {
     setSymbol(item.symbol);
@@ -127,7 +188,20 @@ export default function HindsightDashboard() {
       selectedRule?.medianGainPct ||
       magnitudeProfile?.medianCloseGainPct ||
       magnitudeProfile?.medianGainPct;
-    const crossParams = keyLevelToCrossToolParams(level, payload.symbol, payload.currentPrice, expectedRebound);
+    const nearestBelowSupport =
+      level.kind === "resistance"
+        ? payload.keyLevels
+            .filter(k => k.kind === "support" && k.price < payload.currentPrice)
+            .sort((a, b) => b.price - a.price)[0] ??
+          payload.keyLevels.find(k => k.kind === "support")
+        : undefined;
+    const crossParams = keyLevelToCrossToolParams(
+      level,
+      payload.symbol,
+      payload.currentPrice,
+      expectedRebound,
+      nearestBelowSupport
+    );
     const url = buildTradeDisciplineUrl(crossParams, "https://discipline.internal/calculator");
     setDisciplineUrlModal(url);
   };
@@ -145,7 +219,7 @@ export default function HindsightDashboard() {
               <div className="flex items-center gap-2">
                 <h1 className="text-lg font-bold tracking-tight text-white">天台马后炮</h1>
                 <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-400">
-                  v0.5.0
+                  v0.6.1
                 </span>
                 <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-400 border border-emerald-500/20">
                   拐点共性挖掘
@@ -248,6 +322,10 @@ export default function HindsightDashboard() {
                   <option value={2} className="bg-slate-900">近 2 年</option>
                   <option value={3} className="bg-slate-900">近 3 年</option>
                   <option value={5} className="bg-slate-900">近 5 年 (推荐)</option>
+                  <option value={8} className="bg-slate-900">近 8 年</option>
+                  <option value={10} className="bg-slate-900">近 10 年</option>
+                  <option value={15} className="bg-slate-900">近 15 年</option>
+                  <option value={20} className="bg-slate-900">近 20 年</option>
                 </select>
               </div>
             </div>
@@ -281,6 +359,11 @@ export default function HindsightDashboard() {
             样本量提示：当前回溯期内有效波段仅 {magnitudeProfile.sampleCount} 个（少于 15 个统计稳健阈值），分位数与归因结论仅供参考，建议拉长回溯年限或降低启动涨幅门槛。
           </div>
         )}
+        {ledgerNotice && (
+          <div className="mb-4 rounded-lg border border-emerald-700/50 bg-emerald-950/50 px-4 py-2 text-xs text-emerald-300">
+            {ledgerNotice}
+          </div>
+        )}
         {/* Top Info Cards */}
         {payload && (
           <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -302,25 +385,50 @@ export default function HindsightDashboard() {
               </div>
 
               <div className="mt-4 border-t border-slate-800/80 pt-3">
-                <div className="text-xs text-slate-400 mb-1.5">启动信号诊断:</div>
-                {payload.activeSignals.length > 0 ? (
-                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/40 p-2.5 text-xs text-emerald-300">
-                    <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>已命中历史高胜率启动规律!</span>
+                <div className="text-xs text-slate-400 mb-1.5">当下信号诊断（多空双侧）:</div>
+                {payload.activeSignals.length > 0 ? (() => {
+                  const sig = payload.activeSignals[0];
+                  const isBearishSig = sig.category === "bearish_peak" || sig.category === "breakdown_risk";
+                  return (
+                    <div
+                      className={`rounded-lg border p-2.5 text-xs ${
+                        isBearishSig
+                          ? "border-rose-500/40 bg-rose-950/40 text-rose-200"
+                          : "border-emerald-500/30 bg-emerald-950/40 text-emerald-300"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className={`flex items-center gap-1.5 font-semibold ${isBearishSig ? "text-rose-400" : "text-emerald-400"}`}>
+                          {isBearishSig ? <ShieldAlert className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+                          <span>{isBearishSig ? "已命中历史见顶/破位风险!" : "已命中历史高胜率启动规律!"}</span>
+                        </div>
+                        <button
+                          onClick={() =>
+                            handleRecordValidation({
+                              ruleId: `active_${sig.title}`,
+                              ruleTitle: sig.title,
+                              category: sig.category,
+                              winRate: sig.winRate,
+                            })
+                          }
+                          className="shrink-0 rounded bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-white border border-slate-700 hover:bg-indigo-600"
+                        >
+                          记入验证
+                        </button>
+                      </div>
+                      <div className="mt-1 text-[11px] opacity-90">
+                        {sig.title} ({isBearishSig ? "历史应验率" : "历史胜率"}: {(sig.winRate * 100).toFixed(1)}%)
+                      </div>
                     </div>
-                    <div className="mt-1 text-[11px] text-emerald-200/90">
-                      {payload.activeSignals[0].title} (历史胜率: {(payload.activeSignals[0].winRate * 100).toFixed(1)}%)
-                    </div>
-                  </div>
-                ) : (
+                  );
+                })() : (
                   <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs text-slate-400">
                     <div className="flex items-center gap-1.5 text-slate-300 font-medium">
                       <Info className="h-4 w-4 text-slate-400" />
-                      <span>当前未触发极端低位启动信号</span>
+                      <span>当前未触发高置信买点或见顶信号</span>
                     </div>
                     <div className="mt-0.5 text-[11px] text-slate-500">
-                      处于正常波动区间，建议等待关键均线支撑防守确认。
+                      处于正常波动区间，可关注右侧临近触发监控与均线支撑/压力位。
                     </div>
                   </div>
                 )}
@@ -365,8 +473,15 @@ export default function HindsightDashboard() {
                   </div>
                 </div>
               </div>
-              <div className="mt-3 text-[11px] text-slate-400">
-                启动门槛 &ge; {(minSwingPct * 100).toFixed(0)}%，联动纪律默认采用可交易的<strong>收盘口径/选中规则中位涨幅</strong>测算目标止盈位。
+              <div className="mt-3 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-1">
+                <span>
+                  启动门槛 &ge; {(minSwingPct * 100).toFixed(0)}%，联动纪律默认采用<strong>收盘口径/规则中位涨幅</strong>测算目标止盈位。
+                </span>
+                {peakSummary && peakSummary.sampleCount > 0 && (
+                  <span className="text-rose-300/90">
+                    见顶波峰 {peakSummary.sampleCount} 次 · 中位回撤 -{peakSummary.medianDropPct}% (P80 -{peakSummary.p80DropPct}%)
+                  </span>
+                )}
               </div>
             </div>
 
@@ -385,26 +500,29 @@ export default function HindsightDashboard() {
                 本工具负责挖掘历史启动共性与点位胜率，止损与软线容差已按历史 80 分位下影刺穿深度严格测算。
               </p>
               <div className="mt-3 space-y-1.5">
-                {payload.keyLevels.slice(0, 2).map((lvl, i) => (
-                  <div
-                    key={i}
-                    className="flex items-center justify-between rounded-lg bg-slate-950/80 px-2.5 py-1.5 text-xs border border-slate-800"
-                  >
-                    <div>
-                      <span className="font-semibold text-slate-200">{lvl.sourceRuleTitle}</span>
-                      <div className="text-[10px] text-slate-400">
-                        点位 {lvl.price.toFixed(2)} · 建议防守止损 {lvl.suggestedStop?.toFixed(2)} (容差 {lvl.bufferPct}%)
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => handleOpenDiscipline(lvl)}
-                      className="flex items-center gap-1 rounded bg-indigo-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-600 transition-colors"
+                {payload.keyLevels
+                  .filter(l => l.kind === "support")
+                  .slice(0, 2)
+                  .map((lvl, i) => (
+                    <div
+                      key={i}
+                      className="flex items-center justify-between rounded-lg bg-slate-950/80 px-2.5 py-1.5 text-xs border border-slate-800"
                     >
-                      <span>联动纪律</span>
-                      <ArrowUpRight className="h-3 w-3" />
-                    </button>
-                  </div>
-                ))}
+                      <div>
+                        <span className="font-semibold text-slate-200">{lvl.sourceRuleTitle}</span>
+                        <div className="text-[10px] text-slate-400">
+                          点位 {lvl.price.toFixed(2)} · 建议防守止损 {lvl.suggestedStop?.toFixed(2)} (容差 {lvl.bufferPct}%)
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => handleOpenDiscipline(lvl)}
+                        className="flex items-center gap-1 rounded bg-indigo-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-600 transition-colors"
+                      >
+                        <span>联动纪律</span>
+                        <ArrowUpRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
               </div>
             </div>
           </div>
@@ -417,6 +535,7 @@ export default function HindsightDashboard() {
             <HindsightChart
               candles={candles}
               swings={swings}
+              bearishPeaks={bearishPeaks}
               selectedRuleResult={selectedRule}
             />
 
@@ -508,111 +627,162 @@ export default function HindsightDashboard() {
               </div>
             )}
 
-            {/* Key Levels Table */}
-            {payload && payload.keyLevels.length > 0 && (
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 shadow-xl">
-                <div className="mb-3 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <BarChart3 className="h-4 w-4 text-sky-400" />
-                    <h3 className="text-sm font-semibold text-slate-200">关键支撑防守位与刺穿统计</h3>
+            {/* Key Levels Table (Support vs Resistance) */}
+            {payload && payload.keyLevels.length > 0 && (() => {
+              const supportLevels = payload.keyLevels.filter(l => l.kind === "support");
+              const resistanceLevels = payload.keyLevels.filter(l => l.kind === "resistance");
+              const visibleLevels = levelTab === "support" ? supportLevels : resistanceLevels;
+              const isRes = levelTab === "resistance";
+
+              return (
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 shadow-xl">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <BarChart3 className="h-4 w-4 text-sky-400" />
+                      <h3 className="text-sm font-semibold text-slate-200">
+                        {isRes ? "关键压力受阻位与向上刺穿统计" : "关键支撑防守位与刺穿统计"}
+                      </h3>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5 text-[11px]">
+                        <button
+                          onClick={() => setLevelTab("support")}
+                          className={`rounded px-2.5 py-1 transition-colors ${
+                            levelTab === "support" ? "bg-sky-600 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          回踩支撑 ({supportLevels.length})
+                        </button>
+                        <button
+                          onClick={() => setLevelTab("resistance")}
+                          className={`rounded px-2.5 py-1 transition-colors ${
+                            levelTab === "resistance" ? "bg-rose-600 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          反弹压力 ({resistanceLevels.length})
+                        </button>
+                      </div>
+                      <span className="text-xs text-slate-400 hidden sm:inline">
+                        基于过去 {payload.lookbackYears} 年触碰样本
+                      </span>
+                    </div>
                   </div>
-                  <span className="text-xs text-slate-400">
-                    基于过去 {payload.lookbackYears} 年历史触碰样本
-                  </span>
+                  {visibleLevels.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      当前回溯期内暂无满足阈值（触碰 &ge; 2 次且有效率 &ge; 50%）的{isRes ? "压力位" : "支撑位"}统计。
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-slate-400">
+                            <th className="pb-2 font-medium">均线/点位</th>
+                            <th className="pb-2 font-medium">当前价位</th>
+                            <th className="pb-2 font-medium">距离当前价</th>
+                            <th className="pb-2 font-medium">{isRes ? "测试/受阻回落" : "触碰/成功防守"}</th>
+                            <th className="pb-2 font-medium">{isRes ? "受阻率" : "防守成功率"}</th>
+                            <th className="pb-2 font-medium">{isRes ? "假突破率" : "假跌破率"}</th>
+                            <th className="pb-2 font-medium">{isRes ? "突破确认线" : "建议防守软线"}</th>
+                            <th className="pb-2 text-right font-medium">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {visibleLevels.map((lvl, idx) => (
+                            <tr key={idx} className="hover:bg-slate-900/40">
+                              <td className="py-2.5 font-medium text-slate-200">{lvl.sourceRuleTitle}</td>
+                              <td className="py-2.5 text-sky-400 font-semibold">{lvl.price.toFixed(2)}</td>
+                              <td className={`py-2.5 ${lvl.distancePct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                                {lvl.distancePct >= 0 ? `+${lvl.distancePct}%` : `${lvl.distancePct}%`}
+                              </td>
+                              <td className="py-2.5 text-slate-300">
+                                {lvl.touches} 次 ({isRes ? "受阻" : "成功"}{" "}
+                                {lvl.indicatorRef ? (lvl.touches! * lvl.indicatorRef.historicalHoldRate).toFixed(0) : lvl.touches} 次)
+                              </td>
+                              <td className="py-2.5">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-semibold border ${
+                                    isRes
+                                      ? "bg-rose-950 text-rose-300 border-rose-800/40"
+                                      : "bg-emerald-950 text-emerald-400 border-emerald-800/40"
+                                  }`}
+                                >
+                                  {lvl.indicatorRef ? `${(lvl.indicatorRef.historicalHoldRate * 100).toFixed(1)}%` : "100%"}
+                                </span>
+                              </td>
+                              <td className="py-2.5 text-slate-400">
+                                {((lvl.falseBreakRate || 0) * 100).toFixed(1)}% (建议确认 {lvl.indicatorRef?.recommendedConfirmDays || 1} 天)
+                              </td>
+                              <td className="py-2.5 text-amber-300">
+                                {lvl.suggestedStop?.toFixed(2)} ({isRes ? "刺穿+" : "容差"} {lvl.bufferPct}%)
+                              </td>
+                              <td className="py-2.5 text-right">
+                                <button
+                                  onClick={() => handleOpenDiscipline(lvl)}
+                                  className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-indigo-300 hover:bg-indigo-600 hover:text-white transition-colors"
+                                >
+                                  <span>{isRes ? "设为目标" : "带入纪律"}</span>
+                                  <ArrowUpRight className="h-3 w-3" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-800 text-slate-400">
-                        <th className="pb-2 font-medium">均线/点位</th>
-                        <th className="pb-2 font-medium">当前价位</th>
-                        <th className="pb-2 font-medium">距离当前价</th>
-                        <th className="pb-2 font-medium">触碰/成功防守</th>
-                        <th className="pb-2 font-medium">防守成功率</th>
-                        <th className="pb-2 font-medium">假跌破率</th>
-                        <th className="pb-2 font-medium">建议防守软线</th>
-                        <th className="pb-2 text-right font-medium">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/60">
-                      {payload.keyLevels.map((lvl, idx) => (
-                        <tr key={idx} className="hover:bg-slate-900/40">
-                          <td className="py-2.5 font-medium text-slate-200">{lvl.sourceRuleTitle}</td>
-                          <td className="py-2.5 text-sky-400 font-semibold">{lvl.price.toFixed(2)}</td>
-                          <td className={`py-2.5 ${lvl.distancePct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
-                            {lvl.distancePct >= 0 ? `+${lvl.distancePct}%` : `${lvl.distancePct}%`}
-                          </td>
-                          <td className="py-2.5 text-slate-300">
-                            {lvl.touches} 次 (成功 {lvl.indicatorRef ? (lvl.touches! * lvl.indicatorRef.historicalHoldRate).toFixed(0) : lvl.touches} 次)
-                          </td>
-                          <td className="py-2.5">
-                            <span className="rounded bg-emerald-950 px-1.5 py-0.5 text-emerald-400 font-semibold border border-emerald-800/40">
-                              {lvl.indicatorRef ? `${(lvl.indicatorRef.historicalHoldRate * 100).toFixed(1)}%` : "100%"}
-                            </span>
-                          </td>
-                          <td className="py-2.5 text-slate-400">
-                            {((lvl.falseBreakRate || 0) * 100).toFixed(1)}% (建议确认 {lvl.indicatorRef?.recommendedConfirmDays || 1} 天)
-                          </td>
-                          <td className="py-2.5 text-amber-300">
-                            {lvl.suggestedStop?.toFixed(2)} (容差 {lvl.bufferPct}%)
-                          </td>
-                          <td className="py-2.5 text-right">
-                            <button
-                              onClick={() => handleOpenDiscipline(lvl)}
-                              className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-indigo-300 hover:bg-indigo-600 hover:text-white transition-colors"
-                            >
-                              <span>带入纪律</span>
-                              <ArrowUpRight className="h-3 w-3" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
+              );
+            })()}
           </div>
 
           {/* Right Col: Leaderboard & Swings Drawer */}
           <div className="space-y-4">
-            {/* Near-Trigger Proximity Radar */}
-            {nearTriggers.length > 0 && (
+            {/* Near-Trigger Proximity Radar (Bullish & Bearish Peak) */}
+            {(nearTriggers.length > 0 || peakNearTriggers.length > 0) && (
               <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 shadow-lg">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-200">临近触发监控 (最新K线距离)</span>
                   <span className="text-[10px] text-slate-400">按条件接近度排序</span>
                 </div>
                 <div className="mt-2.5 space-y-2">
-                  {nearTriggers.slice(0, 3).map((nt, nIdx) => (
-                    <div
-                      key={nt.ruleId || nIdx}
-                      className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-2.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-slate-200 truncate">{nt.title}</span>
-                        <span
-                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                            nt.satisfiedCount === nt.totalConditions
-                              ? "bg-emerald-950 text-emerald-400 border border-emerald-800/50"
-                              : "bg-indigo-950/70 text-indigo-300 border border-indigo-800/40"
-                          }`}
-                        >
-                          已满足 {nt.satisfiedCount}/{nt.totalConditions} · 接近度 {(nt.closeness * 100).toFixed(0)}%
-                        </span>
+                  {[...nearTriggers.slice(0, 2), ...peakNearTriggers.slice(0, 2)].map((nt, nIdx) => {
+                    const isBearishNt = nt.category === "bearish_peak" || nt.category === "breakdown_risk";
+                    return (
+                      <div
+                        key={nt.ruleId || nIdx}
+                        className={`rounded-lg border p-2.5 text-xs ${
+                          isBearishNt
+                            ? "border-rose-900/50 bg-rose-950/20"
+                            : "border-slate-800/80 bg-slate-900/50"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-slate-200 truncate">{nt.title}</span>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              nt.satisfiedCount === nt.totalConditions
+                                ? isBearishNt
+                                  ? "bg-rose-950 text-rose-300 border border-rose-800/50"
+                                  : "bg-emerald-950 text-emerald-400 border border-emerald-800/50"
+                                : "bg-indigo-950/70 text-indigo-300 border border-indigo-800/40"
+                            }`}
+                          >
+                            {isBearishNt ? "风险" : "买点"} {nt.satisfiedCount}/{nt.totalConditions} · {(nt.closeness * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="mt-1.5 space-y-1">
+                          {nt.conditions.map((c, cIdx) => (
+                            <div key={cIdx} className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-400">{c.label} ({c.current})</span>
+                              <span className={c.satisfied ? (isBearishNt ? "text-rose-400 font-medium" : "text-emerald-400 font-medium") : "text-amber-300"}>
+                                {c.gapText}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                      <div className="mt-1.5 space-y-1">
-                        {nt.conditions.map((c, cIdx) => (
-                          <div key={cIdx} className="flex items-center justify-between text-[11px]">
-                            <span className="text-slate-400">{c.label} ({c.current})</span>
-                            <span className={c.satisfied ? "text-emerald-400 font-medium" : "text-amber-300"}>
-                              {c.gapText}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -621,35 +791,78 @@ export default function HindsightDashboard() {
             <div className="flex rounded-xl border border-slate-800 bg-slate-950 p-1">
               <button
                 onClick={() => setActiveTab("rules")}
-                className={`flex flex-1 items-center justify-center gap-2 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
                   activeTab === "rules"
                     ? "bg-indigo-600 text-white shadow-md"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Flame className="h-3.5 w-3.5" />
-                <span>高胜率启动规律 ({hypothesesResults.length})</span>
+                <span>规律榜 ({hypothesesResults.length})</span>
               </button>
               <button
                 onClick={() => setActiveTab("swings")}
-                className={`flex flex-1 items-center justify-center gap-2 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
                   activeTab === "swings"
                     ? "bg-indigo-600 text-white shadow-md"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Layers className="h-3.5 w-3.5" />
-                <span>历史波段档案 ({swings.length})</span>
+                <span>波段/波峰 ({swings.length}/{bearishPeaks.length})</span>
+              </button>
+              <button
+                onClick={() => setActiveTab("ledger")}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                  activeTab === "ledger"
+                    ? "bg-indigo-600 text-white shadow-md"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>验证账本 ({validationRecords.length})</span>
               </button>
             </div>
 
             {/* Tab 1: Rules Leaderboard */}
             {activeTab === "rules" && (
               <div className="space-y-3">
-                {hypothesesResults.map((hr, idx) => {
+                <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/50 px-2.5 py-1.5 text-[11px]">
+                  <span className="text-slate-400">方向筛选:</span>
+                  <div className="flex gap-1">
+                    {([
+                      { id: "all", label: "全部" },
+                      { id: "bullish", label: "买点与支撑" },
+                      { id: "bearish", label: "见顶与破位" },
+                    ] as const).map(f => (
+                      <button
+                        key={f.id}
+                        onClick={() => setRuleFilter(f.id)}
+                        className={`rounded px-2 py-0.5 transition-colors ${
+                          ruleFilter === f.id
+                            ? f.id === "bearish"
+                              ? "bg-rose-600 text-white font-medium"
+                              : "bg-indigo-600 text-white font-medium"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {hypothesesResults
+                  .filter(hr => {
+                    const isBear = hr.hypothesis.category === "bearish_peak" || hr.hypothesis.category === "breakdown_risk";
+                    if (ruleFilter === "bullish") return !isBear;
+                    if (ruleFilter === "bearish") return isBear;
+                    return true;
+                  })
+                  .map((hr, idx) => {
                   const isSelected = selectedRule?.hypothesis.id === hr.hypothesis.id;
                   const winRatePct = (hr.winRate * 100).toFixed(1);
                   const baselinePct = (hr.baselineWinRate * 100).toFixed(1);
+                  const isBearishRule = hr.hypothesis.category === "bearish_peak" || hr.hypothesis.category === "breakdown_risk";
 
                   return (
                     <div
@@ -664,6 +877,15 @@ export default function HindsightDashboard() {
                       <div className="flex items-start justify-between gap-2">
                         <div>
                           <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium border ${
+                                isBearishRule
+                                  ? "bg-rose-950 text-rose-300 border-rose-800/50"
+                                  : "bg-emerald-950 text-emerald-300 border-emerald-800/50"
+                              }`}
+                            >
+                              {isBearishRule ? "见顶/破位" : "买点/支撑"}
+                            </span>
                             <span className="font-semibold text-slate-100 text-xs sm:text-sm">
                               {hr.hypothesis.title}
                             </span>
@@ -701,7 +923,7 @@ export default function HindsightDashboard() {
                           )}
                         </div>
                         <div className="text-right shrink-0">
-                          <div className="text-lg font-extrabold text-amber-400">
+                          <div className={`text-lg font-extrabold ${isBearishRule ? "text-rose-400" : "text-amber-400"}`}>
                             {winRatePct}%
                           </div>
                           <div className="text-[10px] text-slate-400">
@@ -710,16 +932,32 @@ export default function HindsightDashboard() {
                         </div>
                       </div>
 
-                      {/* Rule conditions tags */}
-                      <div className="mt-3 flex flex-wrap gap-1.5">
-                        {hr.hypothesis.conditions.map((cond, cIdx) => (
-                          <span
-                            key={cIdx}
-                            className="rounded-md bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 border border-slate-800"
-                          >
-                            {conditionLabel(cond)}
-                          </span>
-                        ))}
+                      {/* Rule conditions tags + record action */}
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap gap-1.5">
+                          {hr.hypothesis.conditions.map((cond, cIdx) => (
+                            <span
+                              key={cIdx}
+                              className="rounded-md bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 border border-slate-800"
+                            >
+                              {conditionLabel(cond)}
+                            </span>
+                          ))}
+                        </div>
+                        <button
+                          onClick={e => {
+                            e.stopPropagation();
+                            handleRecordValidation({
+                              ruleId: hr.hypothesis.id,
+                              ruleTitle: hr.hypothesis.title,
+                              category: hr.hypothesis.category,
+                              winRate: hr.winRate,
+                            });
+                          }}
+                          className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-indigo-300 border border-slate-700 hover:bg-indigo-600 hover:text-white transition-colors"
+                        >
+                          记入验证
+                        </button>
                       </div>
 
                       {/* Stats footer */}
@@ -729,15 +967,18 @@ export default function HindsightDashboard() {
                             触发 {hr.triggerCount} 次 · 达标 {hr.winCount} 次
                           </span>
                           <span>
-                            基准胜率: {baselinePct}% (超额: +{(hr.winRate * 100 - hr.baselineWinRate * 100).toFixed(1)}%)
+                            基准: {baselinePct}% (超额: {(hr.winRate * 100 - hr.baselineWinRate * 100) >= 0 ? "+" : ""}{(hr.winRate * 100 - hr.baselineWinRate * 100).toFixed(1)}%)
                           </span>
                         </div>
                         <div className="flex items-center justify-between text-slate-300">
                           <span>
-                            中位/均值: <strong className="text-emerald-400">+{hr.medianGainPct}% / +{hr.averageGainPct}% ({hr.avgMultiplier}x)</strong>
+                            {isBearishRule ? "中位/均值跌幅: " : "中位/均值: "}
+                            <strong className={isBearishRule ? "text-rose-400" : "text-emerald-400"}>
+                              {isBearishRule ? `-${hr.medianGainPct}% / -${hr.averageGainPct}%` : `+${hr.medianGainPct}% / +${hr.averageGainPct}% (${hr.avgMultiplier}x)`}
+                            </strong>
                           </span>
                           <span>
-                            极值: <strong className="text-amber-400">+{hr.maxGainPct}%</strong> · 均{hr.avgBarsToPeak}根见顶
+                            极值: <strong className="text-amber-400">{isBearishRule ? `-${hr.maxGainPct}%` : `+${hr.maxGainPct}%`}</strong> · 均{hr.avgBarsToPeak}根{isBearishRule ? "见底" : "见顶"}
                           </span>
                         </div>
                       </div>
@@ -747,11 +988,31 @@ export default function HindsightDashboard() {
               </div>
             )}
 
-            {/* Tab 2: Swings Drawer */}
-            {activeTab === "swings" && (
+            {/* Tab 2: Swings & Bearish Peaks Drawer */}
+            {activeTab === "swings" && (() => {
+              const isPeakMode = swingDrawerMode === "bearish";
+              const activeList = isPeakMode ? bearishPeaks : swings;
+              return (
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-1.5 text-xs">
-                  <span className="text-slate-400">波段排序方式:</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-1.5 text-xs">
+                  <div className="flex gap-1">
+                    <button
+                      onClick={() => setSwingDrawerMode("bullish")}
+                      className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                        swingDrawerMode === "bullish" ? "bg-emerald-600 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      上涨波段 ({swings.length})
+                    </button>
+                    <button
+                      onClick={() => setSwingDrawerMode("bearish")}
+                      className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                        swingDrawerMode === "bearish" ? "bg-rose-600 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      见顶波峰 ({bearishPeaks.length})
+                    </button>
+                  </div>
                   <div className="flex gap-1.5">
                     <button
                       onClick={() => setSwingSort("gain")}
@@ -759,7 +1020,7 @@ export default function HindsightDashboard() {
                         swingSort === "gain" ? "bg-indigo-600 text-white font-medium" : "text-slate-400 hover:text-slate-200"
                       }`}
                     >
-                      按反弹倍率从高到低
+                      {isPeakMode ? "按跌幅最大" : "按涨幅最大"}
                     </button>
                     <button
                       onClick={() => setSwingSort("date")}
@@ -772,8 +1033,14 @@ export default function HindsightDashboard() {
                   </div>
                 </div>
                 <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-1">
-                  {[...swings]
-                    .sort((a, b) => (swingSort === "gain" ? b.gainPct - a.gainPct : a.startIndex - b.startIndex))
+                  {[...activeList]
+                    .sort((a, b) =>
+                      swingSort === "gain"
+                        ? isPeakMode
+                          ? a.gainPct - b.gainPct
+                          : b.gainPct - a.gainPct
+                        : a.startIndex - b.startIndex
+                    )
                     .map((s, idx) => (
                       <div
                         key={`${s.startDate}-${s.peakDate}-${idx}`}
@@ -788,16 +1055,29 @@ export default function HindsightDashboard() {
                               </span>
                             )}
                           </span>
-                          <span className="rounded bg-emerald-950 px-2 py-0.5 font-bold text-emerald-400 border border-emerald-800/40">
-                            +{s.gainPct.toFixed(1)}% ({(s.multiplier ?? s.peakPrice / s.startPrice).toFixed(2)}x)
+                          <span
+                            className={`rounded px-2 py-0.5 font-bold border ${
+                              isPeakMode
+                                ? "bg-rose-950 text-rose-400 border-rose-800/40"
+                                : "bg-emerald-950 text-emerald-400 border-emerald-800/40"
+                            }`}
+                          >
+                            {isPeakMode
+                              ? `${s.gainPct.toFixed(1)}%`
+                              : `+${s.gainPct.toFixed(1)}% (${(s.multiplier ?? s.peakPrice / s.startPrice).toFixed(2)}x)`}
                           </span>
                         </div>
                         <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] text-slate-400">
                           <div>
-                            最低/波峰: <span className="text-slate-200">{s.startPrice.toFixed(2)} → {s.peakPrice.toFixed(2)}</span>
+                            {isPeakMode ? "波峰/低点: " : "最低/波峰: "}
+                            <span className="text-slate-200">{s.startPrice.toFixed(2)} → {s.peakPrice.toFixed(2)}</span>
                           </div>
                           <div>
-                            收盘口径: <span className="text-sky-400">+{s.closeGainPct !== undefined ? s.closeGainPct.toFixed(1) : s.gainPct.toFixed(1)}%</span>
+                            收盘口径:{" "}
+                            <span className={isPeakMode ? "text-rose-300" : "text-sky-400"}>
+                              {isPeakMode ? "" : "+"}
+                              {(s.closeGainPct !== undefined ? s.closeGainPct : s.gainPct).toFixed(1)}%
+                            </span>
                           </div>
                           <div>
                             持续: <span className="text-slate-200">{s.durationBars} 根K线</span>
@@ -806,7 +1086,7 @@ export default function HindsightDashboard() {
                         {s.entryFeatures && (
                           <div className="mt-2.5 border-t border-slate-800/70 pt-2">
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
-                              <span>最低点指标:</span>
+                              <span>{isPeakMode ? "见顶日指标:" : "最低点指标:"}</span>
                               <span>KDJ J=<strong className="text-slate-200">{s.entryFeatures.kdjJ}</strong></span>
                               <span>RSI=<strong className="text-slate-200">{s.entryFeatures.rsi}</strong></span>
                               <span>量比=<strong className="text-slate-200">{s.entryFeatures.volumeRatio20}</strong></span>
@@ -819,7 +1099,9 @@ export default function HindsightDashboard() {
                                 {s.entryFeatures.matchedTags.map((tag, tIdx) => (
                                   <span
                                     key={tIdx}
-                                    className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-indigo-300 border border-slate-800"
+                                    className={`rounded bg-slate-900 px-1.5 py-0.5 text-[10px] border border-slate-800 ${
+                                      isPeakMode ? "text-rose-300" : "text-indigo-300"
+                                    }`}
                                   >
                                     {tag}
                                   </span>
@@ -832,6 +1114,22 @@ export default function HindsightDashboard() {
                     ))}
                 </div>
               </div>
+              );
+            })()}
+
+            {/* Tab 3: M4 Validation Ledger */}
+            {activeTab === "ledger" && (
+              <ValidationLedgerPanel
+                records={validationRecords}
+                currentSymbol={payload?.symbol || symbol}
+                onUpdateRecords={next => {
+                  saveValidationLedger(next);
+                  setValidationRecords(next);
+                }}
+                onDeleteRecord={id => {
+                  setValidationRecords(deleteValidationRecord(id));
+                }}
+              />
             )}
           </div>
         </div>

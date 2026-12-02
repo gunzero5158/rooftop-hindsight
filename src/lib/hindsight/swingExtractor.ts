@@ -113,7 +113,7 @@ export function extractSwingSegments(
     }
   }
 
-  // 2. Identify candidate peaks (for bearish peak rules)
+  // 2. Identify candidate peaks (for bearish peak rules with symmetric ZigZag end)
   let lastCoveredPeakIndex = -1;
   for (let i = 1; i < n - 1; i++) {
     const isPeak =
@@ -121,28 +121,39 @@ export function extractSwingSegments(
     if (!isPeak || i <= lastCoveredPeakIndex) continue;
 
     const startHigh = candles[i].high;
-    const maxLookahead = Math.min(n - 1, i + horizonBars);
+    const hardEnd = Math.min(n - 1, i + maxSwingBars);
+    const qualifyTarget = startHigh * (1 - minSwingPct);
 
     let minLow = startHigh;
     let minLowIdx = i;
-    let brokeAboveStart = false;
+    let qualified = false;
+    let ended = false;
 
-    for (let j = i + 1; j <= maxLookahead; j++) {
+    for (let j = i + 1; j <= hardEnd; j++) {
+      if (!qualified && j > i + horizonBars) break;
+
       if (candles[j].low < minLow) {
         minLow = candles[j].low;
         minLowIdx = j;
       }
-      if (candles[j].high > startHigh) {
-        const drop = (startHigh - minLow) / startHigh;
-        if (drop < minSwingPct) {
-          brokeAboveStart = true;
+
+      if (!qualified) {
+        if (minLow <= qualifyTarget) {
+          qualified = true;
+        } else if (candles[j].high > startHigh) {
           break;
         }
       }
+
+      // Structural end: close rebounds minSwingPct from the running trough
+      if (qualified && j > minLowIdx && candles[j].close >= minLow * (1 + minSwingPct)) {
+        ended = true;
+        break;
+      }
     }
 
-    const finalDrop = (startHigh - minLow) / startHigh;
-    if (finalDrop >= minSwingPct && !brokeAboveStart) {
+    if (qualified) {
+      const finalDrop = (startHigh - minLow) / startHigh;
       bearishPeaks.push({
         startIndex: i,
         startDate: candles[i].date,
@@ -151,9 +162,11 @@ export function extractSwingSegments(
         peakDate: candles[minLowIdx].date,
         peakPrice: minLow,
         gainPct: Number((-finalDrop * 100).toFixed(2)),
+        closeGainPct: Number((((minLow - candles[i].close) / candles[i].close) * 100).toFixed(2)),
         multiplier: Number((minLow / startHigh).toFixed(2)),
         durationBars: minLowIdx - i,
         isWin: true,
+        ongoing: !ended && hardEnd === n - 1,
       });
       lastCoveredPeakIndex = minLowIdx;
     }

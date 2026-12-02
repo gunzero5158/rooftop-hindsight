@@ -42,18 +42,18 @@ export function generateLocalHypotheses(
     }
   }
 
-  // Support-hold hypotheses
+  // Support-hold hypotheses (strictly approaching from above)
   if (keyLevels) {
     const strongMAs = keyLevels.filter(k => k.totalTouches >= 3 && k.holdRate >= 0.7);
     for (const sm of strongMAs.slice(0, 3)) {
       hypotheses.push({
         id: `local_hold_${sm.maKey}`,
         category: "support_hold",
-        title: `${sm.maKey} 均线附近支撑防守`,
+        title: `${sm.maKey} 均线回踩支撑防守`,
         conditions: [
-          { type: "price_near_ma", params: { maKey: sm.maKey, minPct: -2.5, maxPct: 2.5 } },
+          { type: "price_near_ma", params: { maKey: sm.maKey, minPct: -2.5, maxPct: 2.5, approachFrom: "above" } },
         ],
-        aiRationale: `历史触碰 ${sm.totalTouches} 次，成功防守率 ${(sm.holdRate * 100).toFixed(1)}%`,
+        aiRationale: `历史从上方回踩 ${sm.maKey} 共 ${sm.totalTouches} 次，成功防守率 ${(sm.holdRate * 100).toFixed(1)}%`,
       });
     }
   }
@@ -66,6 +66,60 @@ export function generateLocalHypotheses(
     conditions: [{ type: "ma_consecutive_break", params: { maKey: "EMA5", days: 2 } }],
     aiRationale: "短期均线连续失守破位特征",
   });
+
+  return hypotheses;
+}
+
+/**
+ * Generates bearish peak and overhead-resistance rejection hypotheses.
+ */
+export function generateBearishHypotheses(
+  bearishPreScanned: AtomPreScanResult[],
+  resistanceLevels?: KeyLevelTouchStat[]
+): HindsightHypothesis[] {
+  const topAtoms = bearishPreScanned.filter(p => p.hitCountInSwings >= 2).slice(0, 6);
+  const hypotheses: HindsightHypothesis[] = [];
+
+  for (const [idx, item] of topAtoms.entries()) {
+    hypotheses.push({
+      id: `local_peak_single_${idx}_${item.atom.type}`,
+      category: "bearish_peak",
+      title: `见顶预警: ${item.label}`,
+      conditions: [item.atom],
+      aiRationale: `历史见顶波峰中高频出现（${item.hitCountInSwings}/${item.totalSwings} 次顶部符合）`,
+    });
+  }
+
+  for (let i = 0; i < Math.min(4, topAtoms.length); i++) {
+    for (let j = i + 1; j < Math.min(5, topAtoms.length); j++) {
+      const a = topAtoms[i];
+      const b = topAtoms[j];
+      if (a.atom.type === b.atom.type) continue;
+
+      hypotheses.push({
+        id: `local_peak_pair_${i}_${j}`,
+        category: "bearish_peak",
+        title: `见顶共振: ${a.label} 且 ${b.label}`,
+        conditions: [a.atom, b.atom],
+        aiRationale: `见顶双指标共振：${a.label} 叠加 ${b.label}`,
+      });
+    }
+  }
+
+  if (resistanceLevels) {
+    const strongRes = resistanceLevels.filter(k => k.totalTouches >= 3 && k.holdRate >= 0.65);
+    for (const sr of strongRes.slice(0, 3)) {
+      hypotheses.push({
+        id: `local_res_reject_${sr.maKey}`,
+        category: "bearish_peak",
+        title: `反抽 ${sr.maKey} 压力受阻回落`,
+        conditions: [
+          { type: "price_near_ma", params: { maKey: sr.maKey, minPct: -2.5, maxPct: 2.5, approachFrom: "below" } },
+        ],
+        aiRationale: `历史从下方反抽 ${sr.maKey} 共 ${sr.totalTouches} 次，受阻率 ${(sr.holdRate * 100).toFixed(1)}%`,
+      });
+    }
+  }
 
   return hypotheses;
 }

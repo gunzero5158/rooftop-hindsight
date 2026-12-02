@@ -91,7 +91,11 @@ export function exportKeyLevel(params: {
 }): HindsightKeyLevel {
   const distancePct = Number((((params.price - params.currentPrice) / params.currentPrice) * 100).toFixed(2));
   const bufferPct = params.pierce80Pct !== undefined ? Number(Math.max(1.0, params.pierce80Pct).toFixed(2)) : 2.0;
-  const suggestedStop = Number((params.price * (1 - bufferPct / 100)).toFixed(2));
+  // Support stop sits below the level; resistance breakout confirmation sits above the level
+  const suggestedStop =
+    params.kind === "resistance"
+      ? Number((params.price * (1 + bufferPct / 100)).toFixed(2))
+      : Number((params.price * (1 - bufferPct / 100)).toFixed(2));
 
   return {
     kind: params.kind,
@@ -114,14 +118,41 @@ export function exportKeyLevel(params: {
 }
 
 /**
- * Formats HindsightKeyLevel into CrossToolUrlParams for trade-discipline
+ * Formats HindsightKeyLevel into CrossToolUrlParams for trade-discipline.
+ * When `level.kind === "resistance"`, maps `level.price` to `refTarget` instead of `refSupport`,
+ * and optionally pairs it with `pairedSupport` for stop-loss protection.
  */
 export function keyLevelToCrossToolParams(
   level: HindsightKeyLevel,
   symbol: string,
   currentPrice?: number,
-  expectedReboundPct?: number
+  expectedReboundPct?: number,
+  pairedSupport?: HindsightKeyLevel
 ): CrossToolUrlParams {
+  if (level.kind === "resistance") {
+    const res: CrossToolUrlParams = {
+      symbol,
+      entry: currentPrice,
+      refTarget: level.price,
+    };
+    if (pairedSupport) {
+      res.refSupport = pairedSupport.price;
+      res.suggestedStop = pairedSupport.suggestedStop ?? Number((pairedSupport.price * 0.98).toFixed(2));
+      res.bufferPct = pairedSupport.bufferPct ?? 2.0;
+      if (pairedSupport.indicatorRef?.type === "EMA" || pairedSupport.indicatorRef?.type === "MA") {
+        res.maType = pairedSupport.indicatorRef.type;
+        const period = pairedSupport.indicatorRef.period;
+        if (period === 5 || period === 10 || period === 20 || period === 30 || period === 60) {
+          res.maPeriod = period;
+        }
+        if (pairedSupport.indicatorRef.recommendedConfirmDays) {
+          res.confirm = pairedSupport.indicatorRef.recommendedConfirmDays;
+        }
+      }
+    }
+    return res;
+  }
+
   const res: CrossToolUrlParams = {
     symbol,
     entry: currentPrice ?? level.price,

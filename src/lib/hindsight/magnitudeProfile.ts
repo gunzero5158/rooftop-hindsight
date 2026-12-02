@@ -1,13 +1,17 @@
 import { Candle } from "../shared-types/interop";
-import { CANDIDATE_ATOM_POOL, checkAtomCondition } from "./univariatePreScan";
-import { evaluateHypothesis } from "./hypothesisEvaluator";
-import { ConditionAtom, MagnitudeFeatureDriver, MagnitudeProfile, SwingSegment, TimelineFeatures } from "./types";
+import { BEARISH_CANDIDATE_ATOM_POOL, CANDIDATE_ATOM_POOL, checkAtomCondition } from "./univariatePreScan";
+import { ForwardWindowCache, buildForwardWindowCache, evaluateHypothesis } from "./hypothesisEvaluator";
+import { ConditionAtom, MagnitudeFeatureDriver, MagnitudeProfile, PeakSummary, SwingSegment, TimelineFeatures } from "./types";
 
 const PATTERN_CN_MAP: Record<string, string> = {
   hammer: "锤头线",
   long_lower_shadow: "长下影线",
+  long_upper_shadow: "长上影线",
+  shooting_star: "射击之星",
   bullish_engulfing: "看涨吞没",
+  bearish_engulfing: "看跌吞没",
   morning_star: "早晨之星",
+  evening_star: "黄昏之星",
   piercing_line: "刺透形态",
   doji: "十字星",
 };
@@ -45,16 +49,19 @@ function isAtomPresentNearTrough(
 }
 
 /**
- * Attaches multiplier and indicator snapshot at the trough bar to each swing segment.
+ * Attaches multiplier and indicator snapshot at the pivot bar to each swing segment.
  */
 export function enrichSwingsWithFeatures(
   swings: SwingSegment[],
-  timeline: TimelineFeatures[]
+  timeline: TimelineFeatures[],
+  mode: "bullish" | "bearish" = "bullish"
 ): SwingSegment[] {
   const maKeys = ["EMA20", "EMA30", "EMA60", "EMA120", "MA20", "MA60"];
+  const pool = mode === "bearish" ? BEARISH_CANDIDATE_ATOM_POOL : CANDIDATE_ATOM_POOL;
+
   return swings.map(s => {
     const feat = timeline[s.startIndex];
-    const multiplier = Number((s.peakPrice / s.startPrice).toFixed(2));
+    const multiplier = s.multiplier ?? Number((s.peakPrice / s.startPrice).toFixed(2));
     if (!feat) return { ...s, multiplier };
 
     // Find closest moving average
@@ -74,10 +81,15 @@ export function enrichSwingsWithFeatures(
     });
 
     let macdState: string | undefined;
-    if (feat.macdDivergence === "bottom") macdState = "MACD底背离";
-    else if (feat.macdCross === "golden") macdState = "MACD金叉";
+    if (mode === "bearish") {
+      if (feat.macdDivergence === "top") macdState = "MACD顶背离";
+      else if (feat.macdCross === "death") macdState = "MACD死叉";
+    } else {
+      if (feat.macdDivergence === "bottom") macdState = "MACD底背离";
+      else if (feat.macdCross === "golden") macdState = "MACD金叉";
+    }
 
-    const matchedTags = CANDIDATE_ATOM_POOL
+    const matchedTags = pool
       .filter(item => isAtomPresentNearTrough(timeline, s.startIndex, item.atom))
       .map(item => item.label);
 
@@ -95,6 +107,40 @@ export function enrichSwingsWithFeatures(
       },
     };
   });
+}
+
+/**
+ * Summarizes drawdown magnitudes and duration for bearish peaks.
+ */
+export function buildPeakSummary(bearishPeaks: SwingSegment[]): PeakSummary {
+  const n = bearishPeaks.length;
+  if (n === 0) {
+    return {
+      sampleCount: 0,
+      avgDropPct: 0,
+      medianDropPct: 0,
+      p80DropPct: 0,
+      maxDropPct: 0,
+      avgCloseDropPct: 0,
+      medianCloseDropPct: 0,
+      medianDurationBars: 0,
+      ongoingCount: 0,
+    };
+  }
+  const drops = bearishPeaks.map(p => Math.abs(p.gainPct));
+  const closeDrops = bearishPeaks.map(p => Math.abs(p.closeGainPct ?? p.gainPct));
+  const durations = bearishPeaks.map(p => p.durationBars);
+  return {
+    sampleCount: n,
+    avgDropPct: round2(avg(drops)),
+    medianDropPct: round2(percentile(drops, 50)),
+    p80DropPct: round2(percentile(drops, 80)),
+    maxDropPct: round2(Math.max(...drops)),
+    avgCloseDropPct: round2(avg(closeDrops)),
+    medianCloseDropPct: round2(percentile(closeDrops, 50)),
+    medianDurationBars: Math.round(percentile(durations, 50)),
+    ongoingCount: bearishPeaks.filter(p => p.ongoing).length,
+  };
 }
 
 /**
@@ -128,7 +174,7 @@ export function buildMagnitudeProfile(
   candles: Candle[],
   swings: SwingSegment[],
   timeline: TimelineFeatures[],
-  options: { minSwingPct?: number; horizonBars?: number; startIndex?: number } = {}
+  options: { minSwingPct?: number; horizonBars?: number; startIndex?: number; forwardCache?: ForwardWindowCache } = {}
 ): MagnitudeProfile {
   const minSwingPct = options.minSwingPct ?? 0.10;
   const horizonBars = options.horizonBars ?? 40;
@@ -138,7 +184,15 @@ export function buildMagnitudeProfile(
   const midCut = Number((basePct * 1.6).toFixed(1));
   const highCut = Number((basePct * 2.5).toFixed(1));
   const n = swings.length;
-  const baselineForwardGainPct = calculateBaselineForwardGain(candles, horizonBars, startIndex);
+  const forwardCache =
+    options.forwardCache &&
+    options.forwardCache.length === candles.length &&
+    options.forwardCache.minSwingPct === minSwingPct &&
+    options.forwardCache.horizonBars === horizonBars &&
+    options.forwardCache.startIndex === startIndex
+      ? options.forwardCache
+      : buildForwardWindowCache(candles, minSwingPct, horizonBars, startIndex);
+  const baselineForwardGainPct = forwardCache.baselineForwardGainPct;
 
   const gains = swings.map(s => s.gainPct);
   const closeGains = swings.map(s => s.closeGainPct ?? s.gainPct);
@@ -168,7 +222,7 @@ export function buildMagnitudeProfile(
       candles,
       timeline,
       { id: `magnitude_${idx}`, category: "bullish_entry", title: item.label, conditions: [item.atom], aiRationale: "" },
-      { minSwingPct, horizonBars, startIndex }
+      { minSwingPct, horizonBars, startIndex, forwardCache }
     );
     if (res.triggerCount === 0) return;
 

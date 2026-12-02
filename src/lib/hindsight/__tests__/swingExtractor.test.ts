@@ -188,4 +188,34 @@ describe("swingExtractor", () => {
     expect(swing!.closeGainPct).toBeCloseTo(58.42, 1);
     expect(swing!.ongoing).toBe(false);
   });
+
+  it("TC-SW-07: Bearish peak ZigZag extension past horizonBars and closeGainPct", () => {
+    const candles = createFlatCandles(150, 120);
+
+    candles[9] = { ...candles[9], high: 145, close: 144 };
+    // Bar 10: peak high = 150, close = 148
+    candles[10] = { ...candles[10], open: 147, high: 150.0, low: 146, close: 148.0 };
+
+    // Drops steadily past horizonBars=30 down to 105 at bar 55
+    for (let i = 11; i <= 55; i++) {
+      const price = 148 - (i - 10) * 0.9;
+      candles[i] = { ...candles[i], open: price + 0.5, high: price + 1, low: price - 1, close: price };
+    }
+    candles[55] = { ...candles[55], open: 108, high: 109, low: 105.0, close: 106.0 };
+
+    // Bar 60: close rebounds > 10% from 105 (close = 118 >= 105 * 1.1 = 115.5)
+    for (let i = 56; i < 60; i++) {
+      candles[i] = { ...candles[i], open: 110, high: 112, low: 108, close: 111 };
+    }
+    candles[60] = { ...candles[60], open: 112, high: 119, low: 111, close: 118.0 };
+
+    const { bearishPeaks } = extractSwingSegments(candles, 0.10, 30);
+    const peak = bearishPeaks.find(p => p.startIndex === 10);
+    expect(peak).toBeDefined();
+    expect(peak!.peakIndex).toBe(55);
+    expect(peak!.peakPrice).toBe(105.0);
+    expect(peak!.gainPct).toBe(-30.0);
+    expect(peak!.closeGainPct).toBeCloseTo(((105 - 148) / 148) * 100, 1);
+    expect(peak!.ongoing).toBe(false);
+  });
 });

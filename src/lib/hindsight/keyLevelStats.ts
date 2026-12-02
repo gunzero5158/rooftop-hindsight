@@ -19,7 +19,8 @@ export function calculateKeyLevelStats(
   timeline: TimelineFeatures[],
   levelKey: string,
   touchTolerancePct: number = 2.5,
-  startIndex: number = 0
+  startIndex: number = 0,
+  approachFrom: "above" | "below" = "above"
 ): SupportResistanceStat {
   const n = candles.length;
   let totalTouches = 0;
@@ -40,53 +41,77 @@ export function calculateKeyLevelStats(
     const prevCandle = candles[i - 1];
     const prevLevel = timeline[i - 1]?.mas[levelKey] || levelPrice;
     const prevTolerance = (touchTolerancePct / 100) * prevLevel;
-
-    // Approach from above: Prior candle must be above the tolerance band, and prior 5 bars mostly above
-    const wasAboveTolerance = prevCandle.close > prevLevel + prevTolerance || prevCandle.low > prevLevel + prevTolerance;
-    let barsAbove = 0;
-    for (let k = i - 5; k < i; k++) {
-      const pLevel = timeline[k]?.mas[levelKey];
-      if (Number.isFinite(pLevel) && candles[k].close > pLevel) {
-        barsAbove++;
-      }
-    }
-
-    // Current candle pulls back into tolerance band
     const c = candles[i];
     const tolerance = (touchTolerancePct / 100) * levelPrice;
-    const entersZone = c.low <= levelPrice + tolerance;
 
-    if (!wasAboveTolerance) continue;
-    if (barsAbove < 3) continue;
-    if (!entersZone) continue;
+    if (approachFrom === "above") {
+      // Approach from above: prior bar above tolerance band and at least 3 of prior 5 bars closed above level
+      const wasAboveTolerance = prevCandle.close > prevLevel + prevTolerance || prevCandle.low > prevLevel + prevTolerance;
+      let barsAbove = 0;
+      for (let k = i - 5; k < i; k++) {
+        const pLevel = timeline[k]?.mas[levelKey];
+        if (Number.isFinite(pLevel) && candles[k].close > pLevel) barsAbove++;
+      }
+      if (!wasAboveTolerance || barsAbove < 3 || c.low > levelPrice + tolerance) continue;
 
-    totalTouches++;
-    lastTouchIndex = i;
+      totalTouches++;
+      lastTouchIndex = i;
 
-    const intradayPiercePct = c.low < levelPrice ? ((levelPrice - c.low) / levelPrice) * 100 : 0;
-
-    // 1. Direct hold: closed at or above level
-    if (c.close >= levelPrice) {
-      holds++;
-      pierceDepths.push(intradayPiercePct);
-    } else {
-      // 2. Closed below level: check next 1~2 bars
-      const next1 = candles[i + 1];
-      const next1Level = timeline[i + 1]?.mas[levelKey] || levelPrice;
-      const next2 = candles[i + 2];
-      const next2Level = timeline[i + 2]?.mas[levelKey] || levelPrice;
-
-      if (next1 && next1.close >= next1Level) {
-        // Reclaimed in 1 day! (TC-KL-01)
-        falseBreakdowns++;
-        pierceDepths.push(Math.max(intradayPiercePct, ((next1Level - next1.low) / next1Level) * 100));
-      } else if (next2 && next2.close >= next2Level) {
-        // Reclaimed in 2 days!
-        falseBreakdowns++;
-        pierceDepths.push(Math.max(intradayPiercePct, ((next2Level - next2.low) / next2Level) * 100));
+      const intradayPiercePct = c.low < levelPrice ? ((levelPrice - c.low) / levelPrice) * 100 : 0;
+      if (c.close >= levelPrice) {
+        holds++;
+        pierceDepths.push(intradayPiercePct);
       } else {
-        // Consecutive 2 days below: true breakdown (TC-KL-01)
-        trueBreakdowns++;
+        const next1 = candles[i + 1];
+        const next1Level = timeline[i + 1]?.mas[levelKey] || levelPrice;
+        const next2 = candles[i + 2];
+        const next2Level = timeline[i + 2]?.mas[levelKey] || levelPrice;
+
+        if (next1 && next1.close >= next1Level) {
+          falseBreakdowns++;
+          pierceDepths.push(Math.max(intradayPiercePct, ((next1Level - next1.low) / next1Level) * 100));
+        } else if (next2 && next2.close >= next2Level) {
+          falseBreakdowns++;
+          pierceDepths.push(Math.max(intradayPiercePct, ((next2Level - next2.low) / next2Level) * 100));
+        } else {
+          trueBreakdowns++;
+        }
+      }
+    } else {
+      // Approach from below: testing overhead resistance
+      const wasBelowTolerance = prevCandle.close < prevLevel - prevTolerance || prevCandle.high < prevLevel - prevTolerance;
+      let barsBelow = 0;
+      for (let k = i - 5; k < i; k++) {
+        const pLevel = timeline[k]?.mas[levelKey];
+        if (Number.isFinite(pLevel) && candles[k].close < pLevel) barsBelow++;
+      }
+      if (!wasBelowTolerance || barsBelow < 3 || c.high < levelPrice - tolerance) continue;
+
+      totalTouches++;
+      lastTouchIndex = i;
+
+      const intradayPiercePct = c.high > levelPrice ? ((c.high - levelPrice) / levelPrice) * 100 : 0;
+      if (c.close <= levelPrice) {
+        // Rejected directly below resistance
+        holds++;
+        pierceDepths.push(intradayPiercePct);
+      } else {
+        const next1 = candles[i + 1];
+        const next1Level = timeline[i + 1]?.mas[levelKey] || levelPrice;
+        const next2 = candles[i + 2];
+        const next2Level = timeline[i + 2]?.mas[levelKey] || levelPrice;
+
+        if (next1 && next1.close <= next1Level) {
+          // False breakout: pulled back below resistance within 1 bar
+          falseBreakdowns++;
+          pierceDepths.push(Math.max(intradayPiercePct, ((next1.high - next1Level) / next1Level) * 100));
+        } else if (next2 && next2.close <= next2Level) {
+          falseBreakdowns++;
+          pierceDepths.push(Math.max(intradayPiercePct, ((next2.high - next2Level) / next2Level) * 100));
+        } else {
+          // Sustained breakout above resistance
+          trueBreakdowns++;
+        }
       }
     }
   }
@@ -99,7 +124,7 @@ export function calculateKeyLevelStats(
 
   return {
     levelKey,
-    approachFrom: "above",
+    approachFrom,
     totalTouches,
     holds,
     holdRate,
@@ -128,13 +153,17 @@ export interface KeyLevelTouchStat {
 export function scanAllKeyLevels(
   candles: Candle[],
   timeline: TimelineFeatures[],
-  startIndex: number = 0
+  startIndex: number = 0,
+  approachFrom: "above" | "below" = "above"
 ): KeyLevelTouchStat[] {
-  const keys = ["EMA5", "EMA10", "EMA20", "EMA30", "EMA60", "MA5", "MA10", "MA20", "MA30", "MA60"];
+  const keys =
+    approachFrom === "above"
+      ? ["EMA5", "EMA10", "EMA20", "EMA30", "EMA60", "MA5", "MA10", "MA20", "MA30", "MA60"]
+      : ["EMA20", "EMA30", "EMA60", "EMA120", "MA20", "MA30", "MA60", "MA120"];
   const res: KeyLevelTouchStat[] = [];
 
   for (const k of keys) {
-    const s = calculateKeyLevelStats(candles, timeline, k, 2.5, startIndex);
+    const s = calculateKeyLevelStats(candles, timeline, k, 2.5, startIndex, approachFrom);
     if (s.totalTouches > 0) {
       res.push({
         maKey: k,
@@ -152,5 +181,13 @@ export function scanAllKeyLevels(
   }
 
   return res;
+}
+
+export function scanAllResistanceLevels(
+  candles: Candle[],
+  timeline: TimelineFeatures[],
+  startIndex: number = 0
+): KeyLevelTouchStat[] {
+  return scanAllKeyLevels(candles, timeline, startIndex, "below");
 }
 

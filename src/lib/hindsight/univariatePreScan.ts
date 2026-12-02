@@ -27,7 +27,15 @@ export function checkAtomCondition(
       const maxPct = Number(atom.params.maxPct ?? 2.5);
       const dist = feature.maDistancesPct[maKey];
       if (typeof dist !== "number" || isNaN(dist)) return false;
-      return dist >= minPct && dist <= maxPct;
+      if (dist < minPct || dist > maxPct) return false;
+      const approach = atom.params.approachFrom;
+      if (approach === "above") {
+        return (feature.priorBarsAboveMa?.[maKey] ?? 5) >= 3;
+      }
+      if (approach === "below") {
+        return (feature.priorBarsAboveMa?.[maKey] ?? 0) <= 2;
+      }
+      return true;
     }
 
     case "kdj_zone_or_cross": {
@@ -51,6 +59,7 @@ export function checkAtomCondition(
     case "macd_state": {
       const mode = String(atom.params.mode || "golden_cross");
       if (mode === "golden_cross") return feature.macdCross === "golden";
+      if (mode === "death_cross") return feature.macdCross === "death";
       if (mode === "bottom_divergence") return feature.macdDivergence === "bottom";
       if (mode === "top_divergence") return feature.macdDivergence === "top";
       if (mode === "hist_positive") return feature.macd.hist > 0;
@@ -76,6 +85,12 @@ export function checkAtomCondition(
       const target = String(atom.params.target || "poc");
       const tolerancePct = Number(atom.params.tolerancePct ?? 2.0);
       if (target === "poc") return Math.abs(feature.vpvr.distPocPct) <= tolerancePct;
+      if (target === "vah" && feature.vpvr.vah > 0) {
+        return Math.abs(((feature.close - feature.vpvr.vah) / feature.vpvr.vah) * 100) <= tolerancePct;
+      }
+      if (target === "val" && feature.vpvr.val > 0) {
+        return Math.abs(((feature.close - feature.vpvr.val) / feature.vpvr.val) * 100) <= tolerancePct;
+      }
       return false;
     }
 
@@ -176,6 +191,77 @@ export function preScanCandidateAtoms(
   }
 
   // Sort by high separation and hit count
+  return results.sort((a, b) => b.separationRatio - a.separationRatio || b.hitCountInSwings - a.hitCountInSwings);
+}
+
+export const BEARISH_CANDIDATE_ATOM_POOL: Array<{ atom: ConditionAtom; label: string }> = [
+  { atom: { type: "price_near_ma", params: { maKey: "EMA20", minPct: 8.0, maxPct: 30.0 } }, label: "高于 EMA20 正乖离 (+8%~+30%)" },
+  { atom: { type: "price_near_ma", params: { maKey: "EMA60", minPct: 12.0, maxPct: 40.0 } }, label: "高于 EMA60 正乖离 (+12%~+40%)" },
+  { atom: { type: "price_near_ma", params: { maKey: "EMA20", minPct: -2.5, maxPct: 2.5, approachFrom: "below" } }, label: "反抽触及 EMA20 压力区 (±2.5%)" },
+  { atom: { type: "price_near_ma", params: { maKey: "EMA60", minPct: -2.5, maxPct: 2.5, approachFrom: "below" } }, label: "反抽触及 EMA60 压力区 (±2.5%)" },
+  { atom: { type: "price_near_ma", params: { maKey: "MA60", minPct: -2.5, maxPct: 2.5, approachFrom: "below" } }, label: "反抽触及 MA60 压力区 (±2.5%)" },
+  { atom: { type: "kdj_zone_or_cross", params: { mode: "j_above", threshold: 90 } }, label: "KDJ 的 J > 90 (超买)" },
+  { atom: { type: "kdj_zone_or_cross", params: { mode: "j_above", threshold: 100 } }, label: "KDJ 的 J > 100 (钝化极值)" },
+  { atom: { type: "kdj_zone_or_cross", params: { mode: "death_cross" } }, label: "KDJ 高位死叉" },
+  { atom: { type: "rsi_zone", params: { mode: "above", threshold: 70 } }, label: "RSI(14) > 70 (超买)" },
+  { atom: { type: "rsi_zone", params: { mode: "above", threshold: 75 } }, label: "RSI(14) > 75 (强超买)" },
+  { atom: { type: "macd_state", params: { mode: "death_cross" } }, label: "MACD 死叉" },
+  { atom: { type: "macd_state", params: { mode: "top_divergence" } }, label: "MACD 顶背离" },
+  { atom: { type: "candlestick_pattern", params: { pattern: "shooting_star" } }, label: "射击之星" },
+  { atom: { type: "candlestick_pattern", params: { pattern: "long_upper_shadow" } }, label: "长上影线 (上影>60%)" },
+  { atom: { type: "candlestick_pattern", params: { pattern: "bearish_engulfing" } }, label: "看跌吞没" },
+  { atom: { type: "candlestick_pattern", params: { pattern: "evening_star" } }, label: "黄昏之星" },
+  { atom: { type: "vpvr_zone_near", params: { target: "vah", tolerancePct: 2.5 } }, label: "触及筹码上沿 VAH" },
+  { atom: { type: "volume_ratio", params: { mode: "above", threshold: 1.8 } }, label: "放量滞涨 (量比 > 1.8)" },
+];
+
+/**
+ * Pre-scans bearish candidate atoms across extracted peak bars (±1 bar window).
+ */
+export function preScanBearishAtoms(
+  timeline: TimelineFeatures[],
+  bearishPeaks: SwingSegment[],
+  startIndex: number = 0
+): AtomPreScanResult[] {
+  const totalPeaks = bearishPeaks.length;
+  const totalBars = Math.max(1, timeline.length - startIndex);
+  const results: AtomPreScanResult[] = [];
+
+  for (const item of BEARISH_CANDIDATE_ATOM_POOL) {
+    let hitPeaks = 0;
+    for (const peak of bearishPeaks) {
+      const s = Math.max(0, peak.startIndex - 1);
+      const e = Math.min(timeline.length - 1, peak.startIndex + 1);
+      let matched = false;
+      for (let i = s; i <= e; i++) {
+        if (checkAtomCondition(timeline[i], item.atom)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) hitPeaks++;
+    }
+
+    let bgHits = 0;
+    for (let i = startIndex; i < timeline.length; i++) {
+      if (checkAtomCondition(timeline[i], item.atom)) bgHits++;
+    }
+
+    const peakRate = totalPeaks > 0 ? hitPeaks / totalPeaks : 0;
+    const bgRate = bgHits / totalBars;
+
+    results.push({
+      atom: item.atom,
+      label: item.label,
+      successRateInSwings: Number(peakRate.toFixed(3)),
+      hitCountInSwings: hitPeaks,
+      totalSwings: totalPeaks,
+      hitCountInFails: bgHits,
+      totalFails: totalBars,
+      separationRatio: Number((peakRate - bgRate).toFixed(3)),
+    });
+  }
+
   return results.sort((a, b) => b.separationRatio - a.separationRatio || b.hitCountInSwings - a.hitCountInSwings);
 }
 

@@ -159,4 +159,39 @@ describe("keyLevelStats", () => {
 
     expect(stats.totalTouches).toBe(5);
   });
+
+  it("TC-KL-04: Overhead resistance rejections vs false breakouts vs sustained breakout", () => {
+    const candles = createCandles(230, 100);
+    // Keep price at 100 up to bar 139, then step down to 85 so EMA60 stays ~91..99 (> 85 * 1.05) through bar 190
+    for (let i = 140; i < 230; i++) {
+      candles[i] = { ...candles[i], open: 85, high: 85.5, low: 84.5, close: 85 };
+    }
+    const baseTimeline = buildFeatureTimeline(candles);
+
+    // Case 1 (bar 150): Direct rejection at EMA60 (high > ema, close <= ema)
+    const ema150 = baseTimeline[150].mas["EMA60"];
+    candles[150] = { ...candles[150], open: 86, high: Number((ema150 * 1.015).toFixed(4)), low: 86, close: Number((ema150 * 0.99).toFixed(4)) };
+
+    // Case 2 (bar 165): False breakout (day 0 closes above EMA60, day 1 pulls back below EMA60)
+    const tl2 = buildFeatureTimeline(candles);
+    const ema165 = tl2[165].mas["EMA60"];
+    candles[165] = { ...candles[165], open: 86, high: Number((ema165 * 1.03).toFixed(4)), low: 86, close: Number((ema165 * 1.02).toFixed(4)) };
+    candles[166] = { ...candles[166], open: 86, high: 86.5, low: 85, close: 85.5 };
+
+    // Case 3 (bar 180): Sustained breakout (day 0..2 all close above EMA60)
+    const tl3 = buildFeatureTimeline(candles);
+    const ema180 = tl3[180].mas["EMA60"];
+    candles[180] = { ...candles[180], open: 86, high: Number((ema180 * 1.05).toFixed(4)), low: 86, close: Number((ema180 * 1.04).toFixed(4)) };
+    candles[181] = { ...candles[181], open: Number((ema180 * 1.04).toFixed(4)), high: Number((ema180 * 1.06).toFixed(4)), low: Number((ema180 * 1.03).toFixed(4)), close: Number((ema180 * 1.05).toFixed(4)) };
+    candles[182] = { ...candles[182], open: Number((ema180 * 1.05).toFixed(4)), high: Number((ema180 * 1.07).toFixed(4)), low: Number((ema180 * 1.04).toFixed(4)), close: Number((ema180 * 1.06).toFixed(4)) };
+
+    const timeline = buildFeatureTimeline(candles);
+    const stats = calculateKeyLevelStats(candles.slice(0, 183), timeline.slice(0, 183), "EMA60", 2.5, 145, "below");
+
+    expect(stats.approachFrom).toBe("below");
+    expect(stats.totalTouches).toBe(3);
+    expect(stats.holds).toBe(1);
+    expect(stats.falseBreakdowns).toBe(1);
+    expect(stats.trueBreakdowns).toBe(1);
+  });
 });

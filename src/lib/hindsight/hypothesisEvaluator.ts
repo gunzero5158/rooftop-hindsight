@@ -2,6 +2,20 @@ import { Candle } from "../shared-types/interop";
 import { checkAtomCondition } from "./univariatePreScan";
 import { EvaluationResult, HindsightHypothesis, TimelineFeatures } from "./types";
 
+export interface ForwardWindowCache {
+  length: number;
+  minSwingPct: number;
+  horizonBars: number;
+  startIndex: number;
+  maxHigh: Float64Array;
+  minLow: Float64Array;
+  barsToHigh: Uint16Array;
+  barsToLow: Uint16Array;
+  bullishBaselineWinRate: number;
+  bearishBaselineWinRate: number;
+  baselineForwardGainPct: number;
+}
+
 export interface EvaluatorOptions {
   minSwingPct?: number; // default 0.10
   horizonBars?: number; // default 40
@@ -9,6 +23,79 @@ export interface EvaluatorOptions {
   minTriggers?: number; // default 8
   startIndex?: number; // first bar of analysis window (bars before are indicator warmup), default 0
   minOosTriggers?: number; // OOS triggers required before judging validated/degraded, default 4
+  forwardCache?: ForwardWindowCache; // shared precomputed forward window lookup
+}
+
+/**
+ * Precomputes forward maxHigh / minLow / barsToPeak and both baseline win rates in a single pass.
+ * Eliminates ~60x repeated O(N * horizonBars) scans across pipeline evaluations.
+ */
+export function buildForwardWindowCache(
+  candles: Candle[],
+  minSwingPct: number,
+  horizonBars: number,
+  startIndex: number = 0
+): ForwardWindowCache {
+  const n = candles.length;
+  const clampedStart = Math.max(0, Math.min(startIndex, Math.max(0, n - 1)));
+  const maxHigh = new Float64Array(n);
+  const minLow = new Float64Array(n);
+  const barsToHigh = new Uint16Array(n);
+  const barsToLow = new Uint16Array(n);
+
+  let bullWins = 0;
+  let bearWins = 0;
+  let judgeableCount = 0;
+  let gainSum = 0;
+  const lastJudgeable = n - horizonBars;
+
+  for (let i = 0; i < n; i++) {
+    const startPrice = candles[i].close;
+    const maxLookahead = Math.min(n - 1, i + horizonBars);
+    let highest = startPrice;
+    let lowest = startPrice;
+    let highOff = 0;
+    let lowOff = 0;
+
+    for (let j = i + 1; j <= maxLookahead; j++) {
+      const ch = candles[j].high;
+      const cl = candles[j].low;
+      if (ch > highest) {
+        highest = ch;
+        highOff = j - i;
+      }
+      if (cl < lowest) {
+        lowest = cl;
+        lowOff = j - i;
+      }
+    }
+
+    maxHigh[i] = highest;
+    minLow[i] = lowest;
+    barsToHigh[i] = highOff;
+    barsToLow[i] = lowOff;
+
+    if (i >= clampedStart && i < lastJudgeable && startPrice > 0) {
+      if (highest >= startPrice * (1 + minSwingPct)) bullWins++;
+      if (lowest <= startPrice * (1 - minSwingPct)) bearWins++;
+      gainSum += ((highest - startPrice) / startPrice) * 100;
+      judgeableCount++;
+    }
+  }
+
+  return {
+    length: n,
+    minSwingPct,
+    horizonBars,
+    startIndex: clampedStart,
+    maxHigh,
+    minLow,
+    barsToHigh,
+    barsToLow,
+    bullishBaselineWinRate: judgeableCount > 0 ? Number((bullWins / judgeableCount).toFixed(3)) : 0.5,
+    bearishBaselineWinRate: judgeableCount > 0 ? Number((bearWins / judgeableCount).toFixed(3)) : 0.5,
+    baselineForwardGainPct: judgeableCount > 0 ? Number((gainSum / judgeableCount).toFixed(2)) : 0,
+  };
 }
 
 /**
@@ -105,7 +192,19 @@ export function evaluateHypothesis(
   const lastJudgeableIndex = n - 1 - horizonBars;
 
   const isBullish = hypothesis.category === "bullish_entry" || hypothesis.category === "support_hold";
-  const baselineWinRate = calculateBaselineWinRate(candles, minSwingPct, horizonBars, isBullish, startIndex);
+  const cacheValid =
+    options.forwardCache &&
+    options.forwardCache.length === n &&
+    options.forwardCache.minSwingPct === minSwingPct &&
+    options.forwardCache.horizonBars === horizonBars &&
+    options.forwardCache.startIndex === startIndex;
+  const cache = cacheValid ? options.forwardCache! : null;
+
+  const baselineWinRate = cache
+    ? isBullish
+      ? cache.bullishBaselineWinRate
+      : cache.bearishBaselineWinRate
+    : calculateBaselineWinRate(candles, minSwingPct, horizonBars, isBullish, startIndex);
 
   // 1. Scan timeline for raw matches
   const rawHitIndices: number[] = [];
@@ -132,7 +231,7 @@ export function evaluateHypothesis(
     }
   }
 
-  // 3. Evaluate each trigger's forward outcome
+  // 3. Evaluate each trigger's forward outcome (O(1) lookup when forwardCache is provided)
   const winningIndices: number[] = [];
   const gains: number[] = [];
   const winGains: number[] = [];
@@ -140,34 +239,44 @@ export function evaluateHypothesis(
 
   for (const i of triggeredIndices) {
     const startPrice = candles[i].close;
-    const maxLookahead = Math.min(n - 1, i + horizonBars);
     let isWin = false;
     let maxGain = 0;
     let peakOffset = 0;
 
-    if (isBullish) {
-      let highest = startPrice;
-      for (let j = i + 1; j <= maxLookahead; j++) {
-        if (candles[j].high > highest) {
-          highest = candles[j].high;
-          peakOffset = j - i;
-        }
-      }
-      maxGain = ((highest - startPrice) / startPrice) * 100;
-      if (highest >= startPrice * (1 + minSwingPct)) {
-        isWin = true;
+    if (cache) {
+      if (isBullish) {
+        const highest = cache.maxHigh[i];
+        peakOffset = cache.barsToHigh[i];
+        maxGain = ((highest - startPrice) / startPrice) * 100;
+        if (highest >= startPrice * (1 + minSwingPct)) isWin = true;
+      } else {
+        const lowest = cache.minLow[i];
+        peakOffset = cache.barsToLow[i];
+        maxGain = ((startPrice - lowest) / startPrice) * 100;
+        if (lowest <= startPrice * (1 - minSwingPct)) isWin = true;
       }
     } else {
-      let lowest = startPrice;
-      for (let j = i + 1; j <= maxLookahead; j++) {
-        if (candles[j].low < lowest) {
-          lowest = candles[j].low;
-          peakOffset = j - i;
+      const maxLookahead = Math.min(n - 1, i + horizonBars);
+      if (isBullish) {
+        let highest = startPrice;
+        for (let j = i + 1; j <= maxLookahead; j++) {
+          if (candles[j].high > highest) {
+            highest = candles[j].high;
+            peakOffset = j - i;
+          }
         }
-      }
-      maxGain = ((startPrice - lowest) / startPrice) * 100;
-      if (lowest <= startPrice * (1 - minSwingPct)) {
-        isWin = true;
+        maxGain = ((highest - startPrice) / startPrice) * 100;
+        if (highest >= startPrice * (1 + minSwingPct)) isWin = true;
+      } else {
+        let lowest = startPrice;
+        for (let j = i + 1; j <= maxLookahead; j++) {
+          if (candles[j].low < lowest) {
+            lowest = candles[j].low;
+            peakOffset = j - i;
+          }
+        }
+        maxGain = ((startPrice - lowest) / startPrice) * 100;
+        if (lowest <= startPrice * (1 - minSwingPct)) isWin = true;
       }
     }
 

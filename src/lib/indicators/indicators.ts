@@ -289,14 +289,23 @@ export interface VpvrResult {
   vah: number; // Value Area High
 }
 
-export function calculateVPVR(candles: Candle[], numBins: number = 30): VpvrResult | null {
-  if (candles.length === 0) return null;
+export function calculateVPVRWindow(
+  candles: Candle[],
+  startIdx: number,
+  endIdx: number,
+  numBins: number = 30,
+  scratchBins?: Float64Array
+): VpvrResult | null {
+  const s = Math.max(0, startIdx);
+  const e = Math.min(candles.length - 1, endIdx);
+  if (candles.length === 0 || s > e || numBins <= 0) return null;
 
   let minPrice = Infinity;
   let maxPrice = -Infinity;
   let totalVolume = 0;
 
-  for (const c of candles) {
+  for (let i = s; i <= e; i++) {
+    const c = candles[i];
     if (c.low < minPrice) minPrice = c.low;
     if (c.high > maxPrice) maxPrice = c.high;
     totalVolume += c.volume;
@@ -307,9 +316,13 @@ export function calculateVPVR(candles: Candle[], numBins: number = 30): VpvrResu
   }
 
   const binSize = (maxPrice - minPrice) / numBins;
-  const bins = new Float64Array(numBins);
+  const bins =
+    scratchBins && scratchBins.length >= numBins
+      ? scratchBins.fill(0, 0, numBins)
+      : new Float64Array(numBins);
 
-  for (const c of candles) {
+  for (let i = s; i <= e; i++) {
+    const c = candles[i];
     const typicalPrice = (c.high + c.low + c.close) / 3;
     const binIdx = Math.min(
       numBins - 1,
@@ -357,4 +370,8 @@ export function calculateVPVR(candles: Candle[], numBins: number = 30): VpvrResu
   const vah = Number((minPrice + (right + 1) * binSize).toFixed(4));
 
   return { poc, val, vah };
+}
+
+export function calculateVPVR(candles: Candle[], numBins: number = 30): VpvrResult | null {
+  return calculateVPVRWindow(candles, 0, candles.length - 1, numBins);
 }

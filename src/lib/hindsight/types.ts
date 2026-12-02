@@ -64,6 +64,7 @@ export interface TimelineFeatures {
   maDistancesPct: Record<string, number>; // (close - ma) / ma * 100
   maSlopes: Record<string, "up" | "down" | "flat">;
   consecutiveBarsBelow: Record<string, number>;
+  priorBarsAboveMa?: Record<string, number>; // Count of prior 5 bars (i-5..i-1) closing above each MA
   // Oscillators
   kdj: { k: number; d: number; j: number };
   kdjCross: "golden" | "death" | "none";
@@ -169,6 +170,18 @@ export interface NearTriggerRule {
   totalConditions: number;
   closeness: number;
   conditions: ConditionGap[];
+}
+
+export interface PeakSummary {
+  sampleCount: number;
+  avgDropPct: number;        // Positive magnitude, e.g. 18.5 means -18.5%
+  medianDropPct: number;
+  p80DropPct: number;
+  maxDropPct: number;
+  avgCloseDropPct: number;
+  medianCloseDropPct: number;
+  medianDurationBars: number;
+  ongoingCount: number;
 }
 
 export interface SupportResistanceStat {
